@@ -39,6 +39,17 @@
         </div>
     </div>
 
+    <section th:if="${!isAdmin}" class="card desk-upcoming" id="deskUpcoming" aria-live="polite">
+        <h2 class="card-title">Следующая пара</h2><div data-content>Загрузка…</div>
+    </section>
+    <section th:if="${!isAdmin}" class="card" id="deskBoard">
+        <h2 class="card-title">Биржа замен</h2><div data-content>Загрузка…</div>
+    </section>
+    <section th:if="${isAdmin}" class="card" id="deskTickets">
+        <h2 class="card-title">Обращения по расписанию</h2><div data-content>Загрузка…</div>
+    </section>
+    <div th:if="${!isAdmin}" th:replace="~{fragments/feedback :: teacherFeedback}"></div>
+    <script src="/js/schedule-desk.js" defer></script>
     <div class="metric-grid">
         <div class="metric-card">
             <div class="metric-label">Пар на этой неделе</div>

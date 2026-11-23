@@ -20,6 +20,7 @@ public class SyntheticGapTest {
         System.out.println("heavyLoad groupGaps(metrics)=" + result.metrics().get("groupGaps")
                 + " recomputed=" + recomputedGaps + " placed=" + result.placed().size());
 
+        verifyPlacement(result, 324, 180);
         assertTrue(recomputedGaps <= 3,
                 "Слишком много окон у групп на плотной сетке: " + recomputedGaps);
     }
@@ -34,7 +35,19 @@ public class SyntheticGapTest {
         System.out.println("moderateLoad groupGaps(metrics)=" + result.metrics().get("groupGaps")
                 + " recomputed=" + recomputedGaps + " placed=" + result.placed().size());
 
+        verifyPlacement(result, 150, 140);
         assertTrue(recomputedGaps == 0, "При умеренной загрузке окон быть не должно: " + recomputedGaps);
+    }
+
+    private void verifyPlacement(SolverResult result, int demand, int minimumPlaced) {
+        org.junit.jupiter.api.Assertions.assertEquals(demand, result.placed().size() + result.missingPairs());
+        assertTrue(result.placed().size() >= minimumPlaced);
+        Set<String> teachers = new HashSet<>(), groups = new HashSet<>(), rooms = new HashSet<>();
+        for (var p : result.placed()) {
+            assertTrue(teachers.add(p.teacherId() + "/" + p.flat()));
+            assertTrue(groups.add(p.groupId() + "/" + p.flat()));
+            assertTrue(rooms.add(p.room() + "/" + p.flat()));
+        }
     }
 
     private SolverResult runScenario(int groupCount, int targetPairsPerGroup, int[][] sharedGroupSets) {

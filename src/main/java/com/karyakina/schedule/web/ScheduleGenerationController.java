@@ -75,14 +75,20 @@ public class ScheduleGenerationController {
                 decisions == null ? List.of() : decisions, adminDisplayName(admin)));
     }
 
+    @GetMapping("/{sessionId}/comparison")
+    public ResponseEntity<?> comparison(@PathVariable String sessionId, Authentication authentication) {
+        if (requireAdmin(authentication) == null) return forbidden();
+        return ResponseEntity.ok(generatorService.comparison(sessionId));
+    }
+
     @PostMapping("/{sessionId}/commit")
     public ResponseEntity<GenerationResultDTO> commit(@PathVariable String sessionId,
-                                                      Authentication authentication) {
+                                                      @RequestParam String version, Authentication authentication) {
         User admin = requireAdmin(authentication);
         if (admin == null) {
             return forbidden();
         }
-        GenerationResultDTO result = generatorService.commit(sessionId, adminDisplayName(admin));
+        GenerationResultDTO result = generatorService.commit(sessionId, adminDisplayName(admin), version);
         if (result.persisted() && result.metrics().getOrDefault("savedPairs", 0) > 0) {
             int year = result.metrics().getOrDefault("academicYear", AcademicYearUtil.getCurrentAcademicYearStart());
             int semester = result.metrics().getOrDefault("semester", AcademicYearUtil.getCurrentSemester());
@@ -129,19 +135,23 @@ public class ScheduleGenerationController {
             return ResponseEntity.status(403).build();
         }
         int year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
-        return ResponseEntity.ok(generatorService.generate(year, false, null));
+        return ResponseEntity.ok(generatorService.legacyResult(generatorService.generateDraft(GenerationRequestDTO.forYear(year, false), adminDisplayName(admin))));
     }
 
     @PostMapping("/apply")
     public ResponseEntity<ScheduleGenerationResultDto> apply(
             @RequestParam(name = "academicYear", required = false) Integer academicYear,
+            @RequestParam(required = false) String sessionId, @RequestParam(required = false) String version,
             Authentication authentication) {
         User admin = requireAdmin(authentication);
         if (admin == null) {
             return ResponseEntity.status(403).build();
         }
         int year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
-        return ResponseEntity.ok(generatorService.generate(year, true, adminDisplayName(admin)));
+        var result = sessionId == null || version == null
+                ? generatorService.generateDraft(GenerationRequestDTO.forYear(year, false), adminDisplayName(admin))
+                : generatorService.commit(sessionId, adminDisplayName(admin), version);
+        return ResponseEntity.ok(generatorService.legacyResult(result));
     }
 
     @ExceptionHandler(Exception.class)

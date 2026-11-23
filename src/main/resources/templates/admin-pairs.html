@@ -21,6 +21,17 @@
         window.DEFAULT_ACADEMIC_YEAR = /*[[${year}]]*/ 2025;
     </script>
 
+    <section class="card desk-planner" id="deskPlanner">
+        <h2 class="card-title">Перенос и обмен пар</h2>
+        <div class="filters">
+            <label>Неделя <input type="date" data-week></label>
+            <label>Группа <select data-group></select></label>
+        </div>
+        <p>Перетащите занятие или выберите его и нажмите на ячейку назначения. Занятая ячейка предложит обмен.</p>
+        <div class="desk-scroll"><table class="data-table" data-grid aria-label="Сетка переноса"></table></div>
+        <p data-impact role="status"></p><div data-preview aria-live="polite"></div>
+    </section>
+    <script src="/js/schedule-planner.js" defer></script>
     <div class="card" style="margin-bottom:1.5rem">
         <div class="filters">
             <label>Учебный год:
@@ -102,7 +113,7 @@
         </div>
         <div class="modal-footer">
             <button class="btn btn-outline" onclick="closeEditPairModal()">Отмена</button>
-            <button class="btn btn-primary" onclick="saveEditPair()">Сохранить</button>
+            <button class="btn btn-primary" onclick="saveEditPair()">Сравнить и опубликовать</button>
         </div>
     </div>
 </div>
@@ -303,7 +314,7 @@ function onTeacherChange() {
 
     groupSelect.disabled = false;
 
-    const teacherLoads = loadsData.filter(l => l.teacher.id == selectedTeacherId);
+    const teacherLoads = loadsData.filter(l => l.teacher?.id == selectedTeacherId);
     const uniqueGroupIds = [...new Set(teacherLoads.map(l => l.group.id))];
 
     console.log('Teacher loads:', teacherLoads.length, 'Groups:', uniqueGroupIds);
@@ -334,54 +345,23 @@ function onGroupChange() {
     }
 
     disciplineSelect.disabled = false;
+    disciplineSelect.replaceChildren(new Option('Выберите дисциплину', ''));
 
     const teacherLoads = loadsData.filter(l =>
-        l.teacher.id == selectedTeacherId && l.group.id == selectedGroupId
+        l.teacher?.id == selectedTeacherId && l.group.id == selectedGroupId
     );
 
     console.log('Filtered loads:', teacherLoads.length);
 
-    const uniqueDisciplineIds = [...new Set(teacherLoads.map(l => l.discipline.id))];
-
-    uniqueDisciplineIds.forEach(discId => {
-        const disc = disciplinesData.find(d => d.id == discId);
-        if (disc) {
-            const opt = document.createElement('option');
-            opt.value = discId;
-            opt.textContent = disc.name;
-            disciplineSelect.appendChild(opt);
-        }
-    });
+    for (const load of teacherLoads) {
+        const repeated = teacherLoads.some(l => l.id !== load.id && l.discipline.id === load.discipline.id);
+        const label = load.discipline.name + (repeated ? ' · ' + (load.tarification?.name || 'Нагрузка') + ' № ' + load.id : '');
+        disciplineSelect.add(new Option(label, load.id));
+    }
 }
 
 function onDisciplineChange() {
-    const discId = document.getElementById('disciplineSelect').value;
-
-    if (!discId) {
-        selectedTeacherLoadId = null;
-        return;
-    }
-
-    const load = loadsData.find(l =>
-        l.teacher.id == selectedTeacherId &&
-        l.group.id == selectedGroupId &&
-        l.discipline.id == discId
-    );
-
-    console.log('Looking for load:', {
-        teacherId: selectedTeacherId,
-        groupId: selectedGroupId,
-        disciplineId: discId,
-        found: load
-    });
-
-    if (load) {
-        selectedTeacherLoadId = load.id;
-        console.log('Selected teacherLoadId:', selectedTeacherLoadId);
-    } else {
-        console.warn('Load not found! Available loads:', loadsData);
-        selectedTeacherLoadId = null;
-    }
+    selectedTeacherLoadId = Number(document.getElementById('disciplineSelect').value) || null;
 }
 
 function loadPairs() {
@@ -415,25 +395,35 @@ function renderPairs() {
 
     pairsData.forEach(p => {
         const tr = document.createElement('tr');
-        const loadId = p.teacherLoad ? p.teacherLoad.id : null;
+        const load = p.teacherLoad;
         const sub = currentWeekSubstitution(p);
-        const teacherCell = sub
-            ? `${p.teacherLoad.teacher.fullName} <span class="substitute-badge" title="${sub.originalTeacherName ? 'Обычно: ' + sub.originalTeacherName : ''}">${sub.actualTeacherName || 'замена'}</span>`
-            : p.teacherLoad.teacher.fullName;
-        if (sub) tr.classList.add('substituted-pair');
-        tr.innerHTML = `
-            <td>${teacherCell}</td>
-            <td>${p.teacherLoad.discipline.name}</td>
-            <td>${p.teacherLoad.group.name}</td>
-            <td>${dayNames[p.dayOfWeek] || p.dayOfWeek}</td>
-            <td class="mono-num">${p.startTime.substring(0,5)} - ${p.endTime.substring(0,5)}</td>
-            <td>${p.classroom}</td>
-            <td>${p.academicWeek || 'Каждую'}</td>
-            <td>
-                <button class="btn btn-sm btn-secondary" onclick="openEditPairModal(${p.id}, '${p.teacherLoad.teacher.fullName.replace(/'/g, "\\'")}', '${p.teacherLoad.discipline.name.replace(/'/g, "\\'")}', '${p.teacherLoad.group.name.replace(/'/g, "\\'")}', '${p.dayOfWeek}', '${p.startTime}', '${p.endTime}', '${p.classroom}', ${p.academicWeek || ''})">Изменить</button>
-                <button class="btn btn-sm btn-danger" onclick="deletePair(${p.id})">Удалить</button>
-            </td>
-        `;
+        const teacher = load?.teacher?.fullName || 'Не назначен';
+        const discipline = load?.discipline?.name || '';
+        const group = load?.group?.name || '';
+        const teacherCell = tr.insertCell();
+        teacherCell.textContent = teacher;
+        if (sub) {
+            tr.classList.add('substituted-pair');
+            const badge = document.createElement('span');
+            badge.className = 'substitute-badge';
+            badge.textContent = sub.actualTeacherName || 'Замена';
+            badge.title = sub.originalTeacherName || teacher;
+            teacherCell.append(' ', badge);
+        }
+        for (const value of [discipline, group, dayNames[p.dayOfWeek] || p.dayOfWeek,
+            p.startTime.slice(0, 5) + ' – ' + p.endTime.slice(0, 5), p.classroom, p.academicWeek || 'Каждую']) {
+            tr.insertCell().textContent = value;
+        }
+        const actions = tr.insertCell();
+        const edit = document.createElement('button');
+        edit.className = 'btn btn-sm btn-secondary';
+        edit.textContent = 'Изменить';
+        edit.onclick = () => openEditPairModal(p.id, teacher, discipline, group, p.dayOfWeek, p.startTime, p.endTime, p.classroom, p.academicWeek);
+        const remove = document.createElement('button');
+        remove.className = 'btn btn-sm btn-danger';
+        remove.textContent = 'Удалить';
+        remove.onclick = () => deletePair(p.id);
+        actions.append(edit, ' ', remove);
         tbody.appendChild(tr);
     });
 }
@@ -462,7 +452,7 @@ function closePairModal() {
 function savePair() {
     const teacherId = selectedTeacherId;
     const groupId = selectedGroupId;
-    const disciplineId = document.getElementById('disciplineSelect').value;
+    const disciplineId = loadsData.find(l => l.id === selectedTeacherLoadId)?.discipline.id;
     const dayOfWeek = document.getElementById('dayOfWeek').value;
     const startTime = document.getElementById('startTime').value;
     const endTime = document.getElementById('endTime').value;
@@ -493,6 +483,7 @@ function savePair() {
     }
 
     const data = {
+        teacherLoadId: selectedTeacherLoadId,
         teacherId: parseInt(teacherId),
         groupId: parseInt(groupId),
         disciplineId: parseInt(disciplineId),
@@ -514,9 +505,10 @@ function savePair() {
         if (r.ok) {
             closePairModal();
             loadPairs();
+            document.dispatchEvent(new Event('schedule-published'));
             showToast('Пара добавлена', 'success');
         } else {
-            showToast('Ошибка добавления. Убедитесь, что нагрузка существует.', 'danger');
+            r.json().catch(() => ({})).then(error => showToast(error.error || 'Не удалось добавить пару', 'danger'));
         }
     });
 }
@@ -524,7 +516,7 @@ function savePair() {
 function deletePair(id) {
     if (!confirm('Удалить эту пару из расписания?')) return;
     fetch(`/api/pairs/${id}`, {method: 'DELETE'})
-        .then(r => { if (r.ok) { loadPairs(); showToast('Пара удалена', 'success'); } else showToast('Ошибка удаления', 'danger'); });
+        .then(r => { if (r.ok) { loadPairs(); document.dispatchEvent(new Event('schedule-published')); showToast('Пара удалена', 'success'); } else showToast('Ошибка удаления', 'danger'); });
 }
 
 function autoDeduct() {
@@ -559,7 +551,7 @@ function closeEditPairModal() {
     editingPairId = null;
 }
 
-function saveEditPair() {
+async function saveEditPair() {
     if (!editingPairId) return;
 
     const dayOfWeek = document.getElementById('editDayOfWeek').value;
@@ -581,19 +573,24 @@ function saveEditPair() {
         academicWeek: academicWeek ? parseInt(academicWeek) : null
     };
 
-    fetch(`/api/pairs/${editingPairId}`, {
-        method: 'PUT',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(data)
-    }).then(r => {
-        if (r.ok) {
-            closeEditPairModal();
-            loadPairs();
-            showToast('Изменения сохранены', 'success');
-        } else {
-            showToast('Ошибка сохранения', 'danger');
-        }
-    });
+    const url = '/api/pairs/' + editingPairId;
+    const options = {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)};
+    try {
+        const checked = await fetch(url + '?preview=true', options);
+        const plan = await checked.json();
+        if (!checked.ok) throw Error(plan.error || 'Не удалось проверить перенос');
+        const day = d => ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY','SATURDAY','SUNDAY'].indexOf(d)];
+        const slot = r => day(r.dayOfWeek) + ' ' + r.startTime.slice(0,5) + '–' + r.endTime.slice(0,5) + ', ауд. ' + r.classroom + (r.academicWeek ? ', неделя ' + r.academicWeek : ', еженедельно');
+        const load = plan.before.teacherLoad;
+        if (!confirm(load.group.name + ' · ' + load.teacher.fullName + '\n' + slot(plan.before) + ' → ' + slot(plan.after)
+                + '\nДействует с ' + plan.effectiveDate + '. Опубликовать?')) return;
+        const res = await fetch(url + '?version=' + encodeURIComponent(plan.version), options);
+        if (!res.ok) throw Error((await res.json()).error || 'Изменение отклонено');
+        closeEditPairModal();
+        loadPairs();
+        document.dispatchEvent(new Event('schedule-published'));
+        showToast('Изменения опубликованы', 'success');
+    } catch (e) { showToast(e.message, 'danger'); }
 }
 
 function openSickLeavesModal() {

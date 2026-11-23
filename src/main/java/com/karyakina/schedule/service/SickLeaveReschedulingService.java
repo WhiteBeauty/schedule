@@ -8,8 +8,8 @@ import com.karyakina.schedule.domain.SubstitutionRequest;
 import com.karyakina.schedule.domain.Teacher;
 import com.karyakina.schedule.domain.TeacherLoad;
 import com.karyakina.schedule.dto.MissingResourceRequest;
+import com.karyakina.schedule.dto.MonthLessonDto;
 import com.karyakina.schedule.dto.RescheduleResultDTO;
-import com.karyakina.schedule.repository.ClassroomRepository;
 import com.karyakina.schedule.repository.LessonInstanceRepository;
 import com.karyakina.schedule.repository.ScheduleRepository;
 import com.karyakina.schedule.repository.SickLeaveRepository;
@@ -45,15 +45,16 @@ public class SickLeaveReschedulingService {
     private final TeacherRepository teacherRepository;
     private final TeacherLoadRepository loadRepository;
     private final ScheduleRepository scheduleRepository;
-    private final ClassroomRepository classroomRepository;
     private final LessonInstanceRepository lessonInstanceRepository;
     private final SubstitutionRequestRepository substitutionRequestRepository;
     private final LessonInstanceService lessonInstanceService;
     private final NotificationService notificationService;
     private final CalendarSlotFinder slotFinder;
+    private final MonthScheduleService published;
     private final GroupWindowService groupWindowService;
     private final HoursRecalculationService hoursRecalculationService;
     private final SettingsService settingsService;
+    private final ScheduleWriteLock writeLock;
 
     @Transactional
     public RescheduleResultDTO handleTeacherSickLeave(Long teacherId, LocalDate startDate, LocalDate endDate) {
@@ -73,10 +74,11 @@ public class SickLeaveReschedulingService {
                         "Преподаватель #" + teacherId + " не найден."));
             }
 
+            writeLock.holdUntilCommit();
             SickLeave sickLeave = findOrCreateSickLeave(teacher, startDate, endDate);
 
             List<LessonInstance> affected = collectAffectedLessons(teacher, sickLeave, startDate, endDate);
-            List<RescheduleResultDTO.Substitution> substitutions = new ArrayList<>();
+            int listed = 0;
             List<RescheduleResultDTO.Moved> moved = new ArrayList<>();
             List<RescheduleResultDTO.Unresolved> unresolved = new ArrayList<>();
             List<MissingResourceRequest> missing = new ArrayList<>();
@@ -84,20 +86,22 @@ public class SickLeaveReschedulingService {
 
             int year = sickLeave.getAcademicYear();
             CalendarSlotFinder.Calendar calendar = slotFinder.open(year, startDate, AcademicYearUtil.semesterEnd(2, year));
-            Pool pool = new Pool(loadRepository.findByAcademicYear(year), teacherRepository.findAll());
+            var bookings = published.getRange(startDate.with(DayOfWeek.MONDAY), endDate.with(DayOfWeek.SUNDAY), year, null, null, false)
+                    .lessons().stream().filter(l -> l.actualTeacherId() != null)
+                    .collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::actualTeacherId));
+            Pool pool = new Pool(loadRepository.findByAcademicYear(year), teacherRepository.findAll(), bookings);
             Map<Long, Set<LocalDate>> holes = new LinkedHashMap<>();
             for (LessonInstance instance : affected) {
                 try {
-                    Candidate substitute = findBestSubstitute(instance, teacher, calendar, pool);
-                    if (substitute != null) {
-                        applySubstitution(instance, sickLeave, substitute, substitutions);
-                        occupyForSubstitute(calendar, instance, substitute.teacher());
-                        if (substitute.overload()) {
-                            warnings.add("Замену на " + instance.getLessonDate() + " ведёт "
-                                    + substitute.teacher().getFullName()
-                                    + " сверх плановой нагрузки, часы уйдут в переработку.");
+                    if (instance.getLessonDate().atTime(instance.getSchedule().getStartTime()).isAfter(LocalDateTime.now())) {
+                        List<Candidate> candidates = eligibleSubstitutes(instance, teacher, calendar, pool);
+                        if (!candidates.isEmpty()) {
+                            listed++;
+                            int offered = publishOffers(instance, sickLeave, candidates);
+                            if (offered > 0) warnings.add("Биржа замен, " + instance.getLessonDate() + " "
+                                    + instance.getSchedule().getStartTime() + " — приглашено преподавателей: " + offered);
+                            continue;
                         }
-                        continue;
                     }
                     String[] failure = new String[1];
                     RescheduleResultDTO.Moved move = tryMoveToFreeSlot(instance, sickLeave, calendar, failure);
@@ -132,9 +136,9 @@ public class SickLeaveReschedulingService {
             }
             warnings.addAll(windows.warnings());
 
-            notifySummary(teacher, sickLeave, affected.size(), substitutions.size(), moved.size(), unresolved.size());
-            log.info("Отсутствие {} ({} — {}): затронуто {}, замен {}, переносов {}, не решено {}, предупреждений {}",
-                    teacher.getFullName(), startDate, endDate, affected.size(), substitutions.size(), moved.size(),
+            notifySummary(teacher, sickLeave, affected.size(), listed, moved.size(), unresolved.size());
+            log.info("Отсутствие {} ({} — {}): затронуто {}, на бирже {}, переносов {}, не решено {}, предупреждений {}",
+                    teacher.getFullName(), startDate, endDate, affected.size(), listed, moved.size(),
                     unresolved.size(), warnings.size());
             unresolved.forEach(u -> log.info("Отсутствие {}: не решена пара {}", teacher.getFullName(), u));
             warnings.forEach(w -> log.info("Отсутствие {}: {}", teacher.getFullName(), w));
@@ -164,7 +168,7 @@ public class SickLeaveReschedulingService {
             }
 
             return new RescheduleResultDTO(sickLeave.getId(), teacher.getId(), teacher.getFullName(),
-                    startDate, endDate, affected.size(), substitutions, moved, unresolved, missing, warnings);
+                    startDate, endDate, affected.size(), listed, List.of(), moved, unresolved, missing, warnings);
 
         } catch (Exception e) {
             log.error("Не удалось обработать больничный преподавателя {}", teacherId, e);
@@ -180,7 +184,9 @@ public class SickLeaveReschedulingService {
         int reverted = 0;
         for (SubstitutionRequest request : substitutionRequestRepository.findBySickLeaveId(sickLeaveId)) {
             LessonInstance li = request.getLessonInstance();
-            if (li != null && li.getStatus() == LessonInstance.Status.REPLACED) {
+            if (li != null && request.getStatus() == SubstitutionRequest.Status.ACCEPTED
+                    && li.getStatus() == LessonInstance.Status.REPLACED
+                    && li.getActualTeacher().getId().equals(request.getCandidateTeacher().getId())) {
                 lessonInstanceService.revertReplacement(li.getId(), "Отмена замены: отсутствие удалено");
                 reverted++;
             }
@@ -209,22 +215,18 @@ public class SickLeaveReschedulingService {
                              int remainingHours) {
     }
 
-    private record Pool(List<TeacherLoad> loads, List<Teacher> teachers) {
+    private record Pool(List<TeacherLoad> loads, List<Teacher> teachers, Map<Long, List<MonthLessonDto>> bookings) {
     }
 
-    // сначала та же дисциплина потом смежная потом любой свободный
-    private Candidate findBestSubstitute(LessonInstance instance, Teacher sickTeacher,
+    private List<Candidate> eligibleSubstitutes(LessonInstance instance, Teacher sickTeacher,
                                          CalendarSlotFinder.Calendar calendar, Pool pool) {
         TeacherLoad originalLoad = instance.getSchedule().getTeacherLoad();
         if (originalLoad == null || originalLoad.getDiscipline() == null) {
-            return null;
+            return List.of();
         }
         LocalDate date = instance.getLessonDate();
-        int pairIdx = GenerationGrid.pairIndex(instance.getSchedule().getStartTime());
         String discipline = originalLoad.getDiscipline().getName();
         Long disciplineId = originalLoad.getDiscipline().getId();
-        String specialty = originalLoad.getGroup() != null ? originalLoad.getGroup().getSpecialty() : null;
-        Long groupId = originalLoad.getGroup() != null ? originalLoad.getGroup().getId() : null;
 
         Map<Long, List<TeacherLoad>> loadsByTeacher = new java.util.HashMap<>();
         for (TeacherLoad l : pool.loads()) {
@@ -235,8 +237,9 @@ public class SickLeaveReschedulingService {
 
         List<Candidate> candidates = new ArrayList<>();
         for (Teacher candidate : pool.teachers()) {
-            if (candidate.getId().equals(sickTeacher.getId())) continue;
-            if (!isFree(candidate, instance, date, pairIdx, calendar)) continue;
+            if (candidate.getId().equals(sickTeacher.getId()) || candidate.getId().equals(instance.getOriginalTeacher().getId())) continue;
+            if (calendar.isTeacherAbsent(candidate.getId(), date)
+                    || !SubstitutionService.canCover(candidate, instance, pool.bookings().getOrDefault(candidate.getId(), List.of()))) continue;
             List<TeacherLoad> own = loadsByTeacher.getOrDefault(candidate.getId(), List.of());
             int remaining = own.stream().mapToInt(this::safeRemainingHours).sum();
             int dayLoad = calendar.teacherPairsOn(candidate.getId(), date);
@@ -259,26 +262,10 @@ public class SickLeaveReschedulingService {
                 candidates.add(new Candidate(candidate, 2, why, true, dayLoad, remaining));
                 continue;
             }
-            boolean sameProfile = own.stream().anyMatch(l -> l.getGroup() != null
-                    && (l.getGroup().getId().equals(groupId)
-                    || (specialty != null && !specialty.isBlank() && specialty.equalsIgnoreCase(l.getGroup().getSpecialty()))));
-            boolean sameDepartment = sickTeacher.getDepartment() != null && !sickTeacher.getDepartment().isBlank()
-                    && sickTeacher.getDepartment().equalsIgnoreCase(candidate.getDepartment());
-            if (sameProfile || sameDepartment) {
-                candidates.add(new Candidate(candidate, 3, sameProfile
-                        ? "Преподаёт у этой группы или специальности, свободен в это время"
-                        : "Та же кафедра, свободен в это время", true, dayLoad, remaining));
-                continue;
-            }
-            candidates.add(new Candidate(candidate, 4, "Свободен в это время", true, dayLoad, remaining));
         }
 
-        return candidates.stream()
-                .sorted(Comparator.comparingInt(Candidate::priorityRank)
-                        .thenComparingInt(Candidate::dayLoad)
-                        .thenComparing(Comparator.comparingInt(Candidate::remainingHours).reversed()))
-                .findFirst()
-                .orElse(null);
+        return candidates.stream().sorted(Comparator.comparingInt(Candidate::priorityRank)
+                .thenComparingInt(Candidate::dayLoad)).toList();
     }
 
     static boolean relatedDisciplines(String a, String b) {
@@ -297,63 +284,28 @@ public class SickLeaveReschedulingService {
         return m.find() ? m.group(1) + m.group(2) : null;
     }
 
-    private boolean isFree(Teacher candidate, LessonInstance instance, LocalDate date, int pairIdx,
-                           CalendarSlotFinder.Calendar calendar) {
-        if (calendar.isTeacherAbsent(candidate.getId(), date)) return false;
-        if (!calendar.fitsAvailability(candidate, date, pairIdx)) return false;
-        if (pairIdx >= 0) return !calendar.isTeacherBusy(candidate.getId(), date, pairIdx);
-        for (LessonInstance other : lessonInstanceRepository.findActiveByActualTeacherIdAndDate(candidate.getId(), date)) {
-            if (other.getSchedule() != null && overlaps(other.getSchedule(), instance.getSchedule())) return false;
+    private int publishOffers(LessonInstance instance, SickLeave leave, List<Candidate> candidates) {
+        lessonInstanceRepository.lockById(instance.getId()).orElseThrow();
+        Set<Long> invited = new java.util.HashSet<>();
+        for (SubstitutionRequest existing : substitutionRequestRepository.findByLessonInstanceIdOrderByPriorityRankAsc(instance.getId())) {
+            if (existing.getSickLeave().getId().equals(leave.getId())) invited.add(existing.getCandidateTeacher().getId());
         }
-        return true;
-    }
-
-    private void occupyForSubstitute(CalendarSlotFinder.Calendar calendar, LessonInstance instance, Teacher substitute) {
-        int pairIdx = GenerationGrid.pairIndex(instance.getSchedule().getStartTime());
-        if (pairIdx < 0) return;
-        LocalDate date = instance.getLessonDate();
-        calendar.release(instance.getSchedule().getId(), date);
-        calendar.occupy(new CalendarSlotFinder.Slot(date, pairIdx, instance.getSchedule().getClassroom(),
-                        AcademicYearUtil.academicWeek(date, instance.getAcademicYear()), false),
-                instance.getSchedule().getTeacherLoad(), substitute.getId(), instance.getSchedule().getId());
-    }
-
-    private void applySubstitution(LessonInstance instance, SickLeave sickLeave, Candidate substitute,
-                                   List<RescheduleResultDTO.Substitution> substitutions) {
-        SubstitutionRequest request = substitutionRequestRepository.save(SubstitutionRequest.builder()
-                .lessonInstance(instance)
-                .sickLeave(sickLeave)
-                .originalTeacher(instance.getOriginalTeacher())
-                .candidateTeacher(substitute.teacher())
-                .priorityRank(substitute.priorityRank())
-                .priorityReason(substitute.reason())
-                .overload(substitute.overload())
-                .status(SubstitutionRequest.Status.ACCEPTED)
-                .respondedAt(LocalDateTime.now())
-                .build());
-
-        lessonInstanceService.replaceInstance(instance.getId(), substitute.teacher(),
-                "Автозамена: " + reasonLabel(sickLeave) + " с " + sickLeave.getStartDate(),
-                "system:auto-substitution");
-
+        int created = 0;
         TeacherLoad load = instance.getSchedule().getTeacherLoad();
-        String groupName = load != null && load.getGroup() != null ? load.getGroup().getName() : "—";
-        String disciplineName = load != null && load.getDiscipline() != null ? load.getDiscipline().getName() : "—";
-
-        String message = "Замена " + instance.getLessonDate() + " "
-                + instance.getSchedule().getStartTime() + "–" + instance.getSchedule().getEndTime()
-                + ": вместо " + instance.getOriginalTeacher().getFullName()
-                + " проведёт " + substitute.teacher().getFullName()
-                + ". Дисциплина: " + disciplineName + ", группа " + groupName
-                + ". Причина выбора: " + substitute.reason() + (substitute.overload() ? " (переработка)." : ".");
-
-        notifyBoth(instance.getOriginalTeacher(), substitute.teacher(), Notification.Type.SUBSTITUTION_ACCEPTED,
-                "Замена на " + instance.getLessonDate(), message, request.getId());
-
-        substitutions.add(new RescheduleResultDTO.Substitution(instance.getId(), groupName, disciplineName,
-                instance.getLessonDate(), instance.getSchedule().getStartTime(),
-                instance.getOriginalTeacher().getFullName(), substitute.teacher().getId(),
-                substitute.teacher().getFullName(), substitute.reason(), substitute.overload()));
+        String message = load.getDiscipline().getName() + " · " + load.getGroup().getName() + " · "
+                + instance.getLessonDate() + " " + instance.getSchedule().getStartTime()
+                + " · ауд. " + instance.effectiveClassroom();
+        for (Candidate candidate : candidates) {
+            if (!invited.add(candidate.teacher().getId())) continue;
+            SubstitutionRequest request = substitutionRequestRepository.save(SubstitutionRequest.builder()
+                    .lessonInstance(instance).sickLeave(leave).originalTeacher(instance.getOriginalTeacher())
+                    .candidateTeacher(candidate.teacher()).priorityRank(candidate.priorityRank()).priorityReason(candidate.reason())
+                    .overload(candidate.overload()).status(SubstitutionRequest.Status.PENDING).build());
+            notificationService.notifyTeacher(candidate.teacher(), Notification.Type.SUBSTITUTION_REQUEST,
+                    "Открыта заявка на замену", message, request.getId());
+            created++;
+        }
+        return created;
     }
 
     private RescheduleResultDTO.Moved tryMoveToFreeSlot(LessonInstance instance, SickLeave sickLeave,
@@ -504,6 +456,12 @@ public class SickLeaveReschedulingService {
                             && !LessonInstanceService.isCredited(instance)) {
                         instance = lessonInstanceService.revertReplacement(instance.getId(),
                                 "Заменяющий тоже отсутствует");
+                        for (var request : substitutionRequestRepository.findByLessonInstanceIdOrderByPriorityRankAsc(instance.getId())) {
+                            if (request.getStatus() == SubstitutionRequest.Status.ACCEPTED || request.getStatus() == SubstitutionRequest.Status.PENDING) {
+                                request.setStatus(SubstitutionRequest.Status.EXPIRED);
+                                request.setRespondedAt(LocalDateTime.now());
+                            }
+                        }
                         wasSubstitute = true;
                     }
                     if (instance.getStatus() == LessonInstance.Status.PLANNED
@@ -519,28 +477,17 @@ public class SickLeaveReschedulingService {
         return new ArrayList<>(affected.values());
     }
 
-    private void notifySummary(Teacher teacher, SickLeave sickLeave, int affected, int substituted,
+    private void notifySummary(Teacher teacher, SickLeave sickLeave, int affected, int listed,
                                int moved, int unresolved) {
         try {
             notificationService.notifyAdmins(Notification.Type.INFO,
                     "Отсутствие преподавателя: " + teacher.getFullName(),
                     "Период: " + sickLeave.getStartDate() + " — " + sickLeave.getEndDate()
-                            + ". Затронуто пар: " + affected + ". Закрыто заменой: " + substituted
+                            + ". Затронуто пар: " + affected + ". На бирже замен: " + listed
                             + ", перенесено: " + moved + ", требует решения: " + unresolved + ".",
                     null);
         } catch (Exception e) {
             log.warn("Не удалось отправить сводку по больничному: {}", e.getMessage());
-        }
-    }
-
-    private void notifyBoth(Teacher original, Teacher substitute, Notification.Type type,
-                            String title, String message, Long requestId) {
-        try {
-            notificationService.notifyTeacher(original, type, title, message, requestId);
-            notificationService.notifyTeacher(substitute, type, title, message, requestId);
-            notificationService.notifyAdmins(type, title, message, requestId);
-        } catch (Exception e) {
-            log.warn("Не удалось отправить уведомление о замене: {}", e.getMessage());
         }
     }
 
@@ -555,19 +502,5 @@ public class SickLeaveReschedulingService {
     private String reasonLabel(SickLeave sickLeave) {
         return sickLeave.getReason() == null || sickLeave.getReason().isBlank()
                 ? "больничный" : sickLeave.getReason();
-    }
-
-    private boolean overlaps(Schedule a, Schedule b) {
-        if (a == null || b == null) {
-            return false;
-        }
-        return overlaps(a.getStartTime(), a.getEndTime(), b.getStartTime(), b.getEndTime());
-    }
-
-    private boolean overlaps(LocalTime startA, LocalTime endA, LocalTime startB, LocalTime endB) {
-        if (startA == null || endA == null || startB == null || endB == null) {
-            return false;
-        }
-        return startA.isBefore(endB) && startB.isBefore(endA);
     }
 }

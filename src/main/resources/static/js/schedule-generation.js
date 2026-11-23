@@ -291,7 +291,7 @@
     }
 
     async function commit() {
-        if (!state.sessionId || state.committing) {
+        if (!state.sessionId || !state.reviewVersion || state.committing) {
             return;
         }
         state.committing = true;
@@ -300,7 +300,7 @@
         commitBtn.textContent = 'Сохраняем...';
         setBusy(true, 'Сохраняем расписание...');
         const sessionId = state.sessionId;
-        let result = await post(API + '/' + encodeURIComponent(sessionId) + '/commit');
+        let result = await post(API + '/' + encodeURIComponent(sessionId) + '/commit?version=' + encodeURIComponent(state.reviewVersion));
         if (!result.persisted && isNetworkFailure(result)) {
             result = await recoverCommit(sessionId, result);
         }
@@ -475,6 +475,41 @@
         }
     }
 
+    let comparisonSequence = 0;
+    async function showComparison(result, button, blocked) {
+        const sequence = ++comparisonSequence;
+        state.reviewVersion = null;
+        const box = document.getElementById('genComparison');
+        box.replaceChildren();
+        if (result.persisted || !result.sessionId || !(result.successSchedule || []).length) return;
+        button.disabled = true;
+        try {
+            const response = await fetch(API + '/' + encodeURIComponent(result.sessionId) + '/comparison');
+            if (!response.ok) throw Error('Не удалось загрузить сравнение');
+            const data = await response.json();
+            if (sequence !== comparisonSequence) return;
+            const heading = document.createElement('h3');
+            heading.textContent = 'Перед публикацией · действует с ' + data.effective;
+            box.append(heading);
+            for (const group of data.groups) {
+                const row = document.createElement('p');
+                row.textContent = group.group + ' · еженедельных пар ' + group.before + ' → ' + group.after +
+                    ' · ' + group.teachers.join(', ');
+                box.append(row);
+            }
+            if (data.stale) box.append('Опубликованное расписание изменилось. При сохранении черновик будет пересчитан.');
+            state.reviewVersion = data.version;
+            button.disabled = blocked;
+        } catch (error) {
+            if (sequence !== comparisonSequence) return;
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.textContent = 'Повторить сравнение';
+            retry.onclick = () => showComparison(result, button, blocked);
+            box.append(error.message, retry);
+        }
+    }
+
     function renderResult(result) {
         const card = document.getElementById('genResultCard');
         if (!card) {
@@ -528,6 +563,7 @@
         commitBtn.disabled = blocking || result.persisted || (result.successSchedule || []).length === 0;
         commitBtn.textContent = result.persisted ? 'Сохранено' : 'Сохранить в расписание';
 
+        showComparison(result, commitBtn, blocking);
         if (showConfirmBanner && !blocking) {
             card.scrollIntoView({behavior: 'smooth', block: 'start'});
         }
@@ -663,7 +699,7 @@
         }
         let html = '<div class="gen-metrics">' +
             metric('Затронуто пар', result.affectedLessons || 0) +
-            metric('Закрыто заменой', (result.substitutions || []).length) +
+            metric('На бирже замен', result.listedLessons || 0) +
             metric('Перенесено', (result.moved || []).length) +
             metric('Требует решения', (result.unresolved || []).length) +
             '</div>';

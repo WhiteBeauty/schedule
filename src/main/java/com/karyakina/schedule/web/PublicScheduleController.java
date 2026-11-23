@@ -61,6 +61,8 @@ public class PublicScheduleController {
         List<Map<String, Object>> lessons = data.lessons().stream().map(l -> {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("date", l.date());
+            row.put("scheduleId", l.scheduleId());
+            row.put("groupId", l.groupId());
             row.put("pairNumber", l.pairNumber());
             row.put("startTime", l.startTime());
             row.put("endTime", l.endTime());

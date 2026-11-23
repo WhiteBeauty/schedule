@@ -28,6 +28,7 @@ public class LessonInstanceService {
     private final TeacherLoadRepository loadRepository;
     private final MonthlyRecordRepository monthlyRecordRepository;
     private final SickLeaveRepository sickLeaveRepository;
+    private final com.karyakina.schedule.repository.SubstitutionRequestRepository substitutionRequestRepository;
 
     public List<LessonInstance> findByDate(LocalDate date) {
         return instanceRepository.findByLessonDate(date);
@@ -59,6 +60,40 @@ public class LessonInstanceService {
                     schedule.getTeacherLoad().getId(), schedule.getTeacherLoad().getTeacher().getId());
         }
         return instanceRepository.findByLessonDate(date);
+    }
+
+    @Transactional
+    public void reassignPlannedLessons(Long loadId, Teacher replacement, LocalDateTime effective) {
+        var planned = instanceRepository.findByTeacherLoadId(loadId).stream()
+                .filter(i -> i.getStatus() == LessonInstance.Status.PLANNED
+                        && !i.getLessonDate().atTime(i.getSchedule().getStartTime()).isBefore(effective)).toList();
+        if (!planned.isEmpty() && substitutionRequestRepository.existsByLessonInstanceIdIn(
+                planned.stream().map(LessonInstance::getId).toList())) {
+            throw new IllegalArgumentException("Сначала завершите обработку заявок на замену по этой нагрузке");
+        }
+        for (var lesson : planned) {
+            lesson.setOriginalTeacher(replacement);
+            lesson.setActualTeacher(replacement);
+        }
+    }
+
+    @Transactional
+    public void prepareTemplateEdit(Long scheduleId, LocalDate boundary, boolean keepHistory) {
+        List<LessonInstance> affected = instanceRepository.findByScheduleIdIn(List.of(scheduleId)).stream()
+                .filter(i -> !keepHistory || !i.getLessonDate().isBefore(boundary)).toList();
+        for (LessonInstance instance : affected) {
+            if (instance.getStatus() != LessonInstance.Status.PLANNED || instance.getClassroomOverride() != null) {
+                throw new IllegalStateException("У пары есть запись в журнале или замена на " + instance.getLessonDate());
+            }
+        }
+        if (!affected.isEmpty()) {
+            var ids = affected.stream().map(LessonInstance::getId).toList();
+            if (substitutionRequestRepository.existsByLessonInstanceIdIn(ids)) {
+                throw new IllegalStateException("По паре уже опубликована заявка на замену");
+            }
+            instanceRepository.deleteAll(affected);
+            instanceRepository.flush();
+        }
     }
 
     @Transactional

@@ -17,6 +17,8 @@
 </div>
 
 <div th:fragment="pageContent" class="app-content">
+    <div th:replace="~{fragments/feedback :: teacherFeedback}"></div>
+    <script src="/js/schedule-desk.js" defer></script>
     <div class="control-bar">
         <div class="control-bar-group">
             <div class="segmented" id="modeSegmented">

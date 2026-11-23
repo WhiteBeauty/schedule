@@ -74,8 +74,9 @@ public class MonthScheduleService {
                         || instance.getStatus() == LessonInstance.Status.INDEPENDENT_WORK);
                 if (cancelled && !withCancelled) continue;
 
-                Long originalTeacherId = load.getTeacher() != null ? load.getTeacher().getId() : null;
-                String originalTeacherName = load.getTeacher() != null ? load.getTeacher().getFullName() : "Не назначен";
+                var original = instance != null && instance.getOriginalTeacher() != null ? instance.getOriginalTeacher() : load.getTeacher();
+                Long originalTeacherId = original == null ? null : original.getId();
+                String originalTeacherName = original == null ? "Не назначен" : original.getFullName();
                 boolean substituted = instance != null && instance.getStatus() == LessonInstance.Status.REPLACED;
                 Long actualTeacherId = instance != null && instance.getActualTeacher() != null
                         ? instance.getActualTeacher().getId() : originalTeacherId;
@@ -95,7 +96,7 @@ public class MonthScheduleService {
                         s.getDayOfWeek().toString(),
                         s.getStartTime().toString(),
                         s.getEndTime().toString(),
-                        s.getClassroom(),
+                        instance == null ? s.getClassroom() : instance.effectiveClassroom(),
                         load.getDiscipline().getName(),
                         load.getGroup().getName(),
                         originalTeacherId,

@@ -30,6 +30,7 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class ApiController {
 
+    private final LoadEditService loadEditService;
     private final TimeSyncService timeSyncService;
     private final TeacherLoadService teacherLoadService;
     private final MonthlyRecordService monthlyRecordService;
@@ -116,10 +117,17 @@ public class ApiController {
     }
 
     @GetMapping("/loads/{id}")
-    public ResponseEntity<TeacherLoad> loadById(@PathVariable Long id) {
-        return loadRepository.findById(id)
+    public ResponseEntity<TeacherLoad> loadById(@PathVariable Long id, Authentication authentication) {
+        return visibleLoad(id, authentication)
                 .map(ResponseEntity::ok)
                 .orElse(ResponseEntity.notFound().build());
+    }
+
+    private java.util.Optional<TeacherLoad> visibleLoad(Long id, Authentication authentication) {
+        return userRepository.findByEmail(authentication.getName()).flatMap(user ->
+                loadRepository.findById(id).filter(load -> user.getRole() == User.Role.ADMIN
+                        || (user.getTeacher() != null && load.getTeacher() != null
+                        && user.getTeacher().getId().equals(load.getTeacher().getId()))));
     }
 
     @PostMapping("/loads/{id}/read-hours")
@@ -355,7 +363,8 @@ public class ApiController {
     }
 
     @GetMapping("/monthly/{loadId}")
-    public ResponseEntity<List<MonthlyRecord>> monthlyByLoad(@PathVariable Long loadId) {
+    public ResponseEntity<List<MonthlyRecord>> monthlyByLoad(@PathVariable Long loadId, Authentication authentication) {
+        if (visibleLoad(loadId, authentication).isEmpty()) return ResponseEntity.notFound().build();
         return ResponseEntity.ok(monthlyRecordService.findByLoad(loadId));
     }
 
@@ -694,7 +703,7 @@ public class ApiController {
             load.setTeacher(teacher);
             load.setGroup(group);
             load.setDiscipline(discipline);
-            applySemesterHours(load, body);
+            LoadEditService.applySemesterHours(load, body);
             load.setReadHours(0);
             load.setAcademicYear(academicYear);
             // без тарификации запись не попадёт в автосоставление
@@ -723,83 +732,11 @@ public class ApiController {
             return ResponseEntity.status(403).build();
         }
 
-        TeacherLoad load = loadRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Load not found: " + id));
-
-        if (body.get("readHours") != null && !body.get("readHours").toString().isBlank()) {
-            int newRead = Integer.parseInt(body.get("readHours").toString());
-            if (load.getReadHours() == null || newRead != load.getReadHours()) {
-                teacherLoadService.updateReadHours(load.getId(), newRead, "admin:" + adminDisplayName(user));
-                load = loadRepository.findById(id).orElse(load);
-            }
+        try {
+            return ResponseEntity.ok(loadEditService.update(id, body, "admin:" + adminDisplayName(user)));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }
-        Long newTeacherId = optionalLong(body.get("teacherId"));
-        if (newTeacherId != null && (load.getTeacher() == null || !load.getTeacher().getId().equals(newTeacherId))) {
-            Teacher newTeacher = teacherRepository.findById(newTeacherId).orElse(null);
-            if (newTeacher == null) {
-                return ResponseEntity.badRequest().body(Map.of("error", "Преподаватель не найден"));
-            }
-            List<String> conflicts = scheduleService.teacherSlotConflicts(load, newTeacher);
-            if (!conflicts.isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of("error", "У преподавателя " + newTeacher.getFullName()
-                        + " в это время уже есть пары: " + String.join("; ", conflicts)));
-            }
-            load.setTeacher(newTeacher);
-        }
-        Long newGroupId = optionalLong(body.get("groupId"));
-        if (newGroupId != null && !newGroupId.equals(load.getGroup().getId())) {
-            if (!scheduleRepository.findByTeacherLoadId(load.getId()).isEmpty()) {
-                return ResponseEntity.badRequest().body(Map.of("error", "У записи уже есть пары в расписании, "
-                        + "группу у неё поменять нельзя — удалите эти пары или заведите новую запись."));
-            }
-            StudyGroup group = groupRepository.findById(newGroupId).orElse(null);
-            if (group != null) load.setGroup(group);
-        }
-        Long newDisciplineId = optionalLong(body.get("disciplineId"));
-        if (newDisciplineId != null && !newDisciplineId.equals(load.getDiscipline().getId())) {
-            disciplineRepository.findById(newDisciplineId).ifPresent(load::setDiscipline);
-        }
-        Long newYear = optionalLong(body.get("academicYear"));
-        if (newYear != null) {
-            load.setAcademicYear(newYear.intValue());
-        }
-        if (body.get("firstSemesterHours") != null || body.get("secondSemesterHours") != null) {
-            applySemesterHours(load, body);
-        } else if (body.get("plannedHours") != null) {
-            load.setPlannedHours(Integer.valueOf(body.get("plannedHours").toString()));
-        }
-        if (body.containsKey("controlPointType1")) {
-            load.setControlPointType1(blankToNull(body.get("controlPointType1")));
-        }
-        if (body.containsKey("controlPointType2")) {
-            load.setControlPointType2(blankToNull(body.get("controlPointType2")));
-        }
-
-        return ResponseEntity.ok(loadRepository.save(load));
-    }
-
-    private void applySemesterHours(TeacherLoad load, Map<String, Object> body) {
-        Long first = optionalLong(body.get("firstSemesterHours"));
-        Long second = optionalLong(body.get("secondSemesterHours"));
-        if (first == null && second == null) {
-            int planned = Math.max(0, Integer.parseInt(body.get("plannedHours").toString()));
-            boolean spring = AcademicYearUtil.getCurrentSemester() == 2;
-            load.setFirstSemesterHours(spring ? 0 : planned);
-            load.setSecondSemesterHours(spring ? planned : 0);
-        } else {
-            load.setFirstSemesterHours(first == null ? 0 : (int) Math.max(0, first));
-            load.setSecondSemesterHours(second == null ? 0 : (int) Math.max(0, second));
-        }
-        load.setPlannedHours(load.getFirstSemesterHours() + load.getSecondSemesterHours());
-    }
-
-    private static Long optionalLong(Object value) {
-        if (value == null || value.toString().isBlank()) return null;
-        return Long.valueOf(value.toString().trim());
-    }
-
-    private static String blankToNull(Object value) {
-        return value == null || value.toString().isBlank() ? null : value.toString();
     }
 
     @DeleteMapping("/schedule/{id}")
@@ -1235,13 +1172,14 @@ public class ApiController {
                     Long groupId = Long.valueOf(groupIdObj.toString());
                     Long disciplineId = Long.valueOf(disciplineIdObj.toString());
 
-                    List<TeacherLoad> loads = loadRepository.findAll();
+                    int selectedYear = Integer.parseInt(body.get("academicYear").toString());
+                    List<TeacherLoad> loads = loadRepository.findByTeacherIdAndAcademicYear(teacherId, selectedYear);
                     for (TeacherLoad load : loads) {
                         if (load.getTeacher() != null && load.getTeacher().getId().equals(teacherId) &&
                             load.getGroup().getId().equals(groupId) &&
                             load.getDiscipline().getId().equals(disciplineId)) {
+                            if (teacherLoadId != null) throw new IllegalStateException("Выберите конкретную нагрузку");
                             teacherLoadId = load.getId();
-                            break;
                         }
                     }
                 }
@@ -1335,6 +1273,8 @@ public class ApiController {
     @PutMapping("/pairs/{id}")
     public ResponseEntity<?> updatePair(
             @PathVariable Long id,
+            @RequestParam(defaultValue = "false") boolean preview,
+            @RequestParam(required = false) String version,
             @RequestBody Map<String, Object> body,
             Authentication authentication) {
         User user = userRepository.findByEmail(authentication.getName())
@@ -1351,6 +1291,12 @@ public class ApiController {
             Integer academicWeek = body.containsKey("academicWeek") && body.get("academicWeek") != null ?
                 Integer.valueOf(body.get("academicWeek").toString()) : null;
 
+            if (preview) {
+                var plan = scheduleService.previewEdit(id, DayOfWeek.valueOf(dayOfWeek), LocalTime.parse(startTime),
+                        LocalTime.parse(endTime), classroom, academicWeek);
+                return ResponseEntity.ok(Map.of("before", plan.before(), "after", plan.after(),
+                        "effectiveDate", plan.effectiveDate(), "version", plan.version()));
+            }
             Schedule before = scheduleRepository.findById(id).orElse(null);
             Schedule beforeSnapshot = before == null ? null : Schedule.builder()
                     .id(before.getId())
@@ -1369,7 +1315,7 @@ public class ApiController {
                 LocalTime.parse(startTime),
                 LocalTime.parse(endTime),
                 classroom,
-                academicWeek
+                academicWeek, version
             );
 
             if (beforeSnapshot != null) {

@@ -312,27 +312,64 @@ public class ImportPersistenceService {
         return updated;
     }
 
+    public record TariffImpact(String group, String discipline, String teacher, int oldAutumn, int newAutumn,
+                              int oldSpring, int newSpring, String action) {}
+    public record TariffPlan(java.util.Map<String, TeacherLoad> matches, List<TeacherLoad> missing,
+                            List<TariffImpact> impacts) {}
+
+    public TariffPlan planTarification(List<TarificationImportService.TarificationRow> rows, Tarification tariff) {
+        List<TeacherLoad> unmatched = tariff.getId() == null ? new java.util.ArrayList<>()
+                : new java.util.ArrayList<>(loadRepository.findByTarificationId(tariff.getId()));
+        unmatched.sort(java.util.Comparator.comparing(TeacherLoad::getId));
+        var grouped = rows.stream().collect(java.util.stream.Collectors.groupingBy(
+                r -> nameKey(r.teacherName, r.groupName, r.disciplineName), java.util.LinkedHashMap::new,
+                java.util.stream.Collectors.toList()));
+        var matches = new java.util.LinkedHashMap<String, TeacherLoad>();
+        var impacts = new java.util.ArrayList<TariffImpact>();
+        for (var entry : grouped.entrySet()) {
+            var r = entry.getValue().get(0);
+            var candidates = unmatched.stream().filter(l -> entry.getKey().equals(loadNameKey(l))).toList();
+            if (candidates.isEmpty() && isBlank(r.teacherName)) {
+                candidates = unmatched.stream().filter(l -> l.getTeacher() != null
+                        && r.groupName.trim().equalsIgnoreCase(l.getGroup().getName())
+                        && r.disciplineName.trim().equalsIgnoreCase(l.getDiscipline().getName())
+                        && !grouped.containsKey(loadNameKey(l)) && used(l)).toList();
+            }
+            if (candidates.size() > 1) throw new IllegalArgumentException("Неоднозначная строка тарификации: " + r.groupName + ", " + r.disciplineName);
+            TeacherLoad found = candidates.isEmpty() ? null : candidates.get(0);
+            if (found != null) {
+                matches.put(entry.getKey(), found);
+                unmatched.remove(found);
+            }
+            int autumn = entry.getValue().stream().mapToInt(v -> nz(v.hours1)).sum();
+            int spring = entry.getValue().stream().mapToInt(v -> nz(v.hours2)).sum();
+            String teacher = found != null && found.getTeacher() != null ? found.getTeacher().getFullName()
+                    : (isBlank(r.teacherName) ? "Вакансия" : r.teacherName);
+            impacts.add(new TariffImpact(r.groupName, r.disciplineName, teacher, found == null ? 0 : nz(found.getFirstSemesterHours()),
+                    autumn, found == null ? 0 : nz(found.getSecondSemesterHours()), spring, found == null ? "Создать" : "Обновить"));
+        }
+        for (TeacherLoad l : unmatched) {
+            impacts.add(new TariffImpact(l.getGroup().getName(), l.getDiscipline().getName(),
+                    l.getTeacher() == null ? "Вакансия" : l.getTeacher().getFullName(), nz(l.getFirstSemesterHours()), 0,
+                    nz(l.getSecondSemesterHours()), 0, used(l) ? "Обнулить план" : "Удалить нагрузку"));
+        }
+        return new TariffPlan(matches, unmatched, impacts);
+    }
+
+    private boolean used(TeacherLoad load) {
+        return nz(load.getReadHours()) > 0 || !scheduleRepository.findByTeacherLoadId(load.getId()).isEmpty();
+    }
+
+    private String loadNameKey(TeacherLoad l) {
+        return nameKey(l.getTeacher() == null ? null : l.getTeacher().getFullName(), l.getGroup().getName(), l.getDiscipline().getName());
+    }
+
     @Transactional
     public ImportResult applyTarificationRows(List<TarificationImportService.TarificationRow> rows,
-                                              Tarification tarification) {
+                                              Tarification tarification, TariffPlan plan) {
         ImportResult result = new ImportResult();
         Integer academicYear = tarification.getAcademicYear();
-
-        java.util.Map<String, TeacherLoad> existingByKey = new java.util.HashMap<>();
-        if (tarification.getId() != null) {
-            for (TeacherLoad l : loadRepository.findByTarificationId(tarification.getId())) {
-                existingByKey.put(loadKey(l.getTeacher() != null ? l.getTeacher().getId() : null,
-                        l.getGroup().getId(), l.getDiscipline().getId()), l);
-            }
-        }
         java.util.Map<String, TeacherLoad> touched = new java.util.LinkedHashMap<>();
-        java.util.Set<String> namedInFile = new java.util.HashSet<>();
-        for (TarificationImportService.TarificationRow row : rows) {
-            if (!isBlank(row.teacherName)) {
-                namedInFile.add(nameKey(row.teacherName, row.groupName, row.disciplineName));
-            }
-        }
-
         for (TarificationImportService.TarificationRow row : rows) {
             Teacher teacher = null;
             if (!isBlank(row.teacherName)) {
@@ -364,7 +401,7 @@ public class ImportPersistenceService {
 
             int hours1 = nz(row.hours1);
             int hours2 = nz(row.hours2);
-            String key = loadKey(teacher != null ? teacher.getId() : null, group.getId(), discipline.getId());
+            String key = nameKey(row.teacherName, row.groupName, row.disciplineName);
 
             TeacherLoad seenInFile = touched.get(key);
             if (seenInFile != null) {
@@ -376,21 +413,9 @@ public class ImportPersistenceService {
                 continue;
             }
 
-            TeacherLoad existing = existingByKey.remove(key);
-            if (existing == null && teacher == null) {
-                // вакансия которая уже стоит в расписании остаётся за тем же преподавателем
-                existing = existingByKey.values().stream()
-                        .filter(l -> l.getTeacher() != null && l.getGroup().getId().equals(group.getId())
-                                && l.getDiscipline().getId().equals(discipline.getId()))
-                        .filter(l -> !namedInFile.contains(nameKey(l.getTeacher().getFullName(),
-                                l.getGroup().getName(), l.getDiscipline().getName())))
-                        .filter(l -> nz(l.getReadHours()) > 0 || !scheduleRepository.findByTeacherLoadId(l.getId()).isEmpty())
-                        .findFirst().orElse(null);
-                if (existing != null) {
-                    existingByKey.values().remove(existing);
-                    result.vacancyKeptWithTeacher.add(discipline.getName() + " / " + group.getName() + " ("
-                            + existing.getTeacher().getFullName() + ")");
-                }
+            TeacherLoad existing = plan.matches().get(key);
+            if (existing != null && teacher == null && existing.getTeacher() != null) {
+                result.vacancyKeptWithTeacher.add(discipline.getName() + " / " + group.getName() + " (" + existing.getTeacher().getFullName() + ")");
             }
             if (existing != null) {
                 existing.setFirstSemesterHours(hours1);
@@ -425,7 +450,7 @@ public class ImportPersistenceService {
             result.processedLoads++;
         }
 
-        for (TeacherLoad stale : existingByKey.values()) {
+        for (TeacherLoad stale : plan.missing()) {
             boolean used = nz(stale.getReadHours()) > 0 || !scheduleRepository.findByTeacherLoadId(stale.getId()).isEmpty();
             if (used) {
                 if (nz(stale.getPlannedHours()) > 0) {
@@ -442,10 +467,6 @@ public class ImportPersistenceService {
             result.removedLoads++;
         }
         return result;
-    }
-
-    private static String loadKey(Long teacherId, Long groupId, Long disciplineId) {
-        return teacherId + "|" + groupId + "|" + disciplineId;
     }
 
     private static String nameKey(String teacher, String group, String discipline) {

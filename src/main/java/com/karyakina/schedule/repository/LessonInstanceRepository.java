@@ -15,6 +15,10 @@ import java.util.Optional;
 @Repository
 public interface LessonInstanceRepository extends JpaRepository<LessonInstance, Long> {
 
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @Query("select li from LessonInstance li where li.id = :id")
+    Optional<LessonInstance> lockById(@Param("id") Long id);
+
     @EntityGraph(attributePaths = {"schedule", "teacherLoad", "teacherLoad.teacher", "teacherLoad.group",
             "teacherLoad.discipline", "originalTeacher", "actualTeacher"})
     Optional<LessonInstance> findByScheduleIdAndLessonDate(Long scheduleId, LocalDate lessonDate);

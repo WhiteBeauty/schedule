@@ -25,6 +25,7 @@ public class TarificationImportService {
 
     private final ImportPersistenceService persistenceService;
     private final TarificationRepository tarificationRepository;
+    private final ScheduleWriteLock writeLock;
 
     private static final int GROUP_BLOCK_WIDTH = 4;
     private static final Pattern LEADING_NUMBER = Pattern.compile("(\\d+)");
@@ -52,12 +53,45 @@ public class TarificationImportService {
     @Transactional
     public ImportReportDto importFile(MultipartFile file, Integer academicYear, String tarificationName,
                                       String importedBy) {
+        return importFile(file, academicYear, tarificationName, importedBy, null, null);
+    }
+
+    public record Comparison(List<ImportPersistenceService.TariffImpact> rows, String version) {}
+
+    private Comparison comparison(MultipartFile file, Long target, ImportPersistenceService.TariffPlan plan) {
+        try {
+            var hash = java.security.MessageDigest.getInstance("SHA-256");
+            hash.update(file.getBytes());
+            hash.update((target + "|" + plan.impacts()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return new Comparison(plan.impacts(), java.util.HexFormat.of().formatHex(hash.digest()));
+        } catch (java.io.IOException | java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Не удалось проверить файл", e);
+        }
+    }
+
+    @Transactional(readOnly = true)
+    public Comparison previewUpdate(MultipartFile file, int year, Long target) {
+        var parsed = parse(file);
+        if (parsed.fatalError != null || parsed.rows.isEmpty()) {
+            throw new IllegalArgumentException(parsed.fatalError == null ? "В файле нет строк с часами" : parsed.fatalError);
+        }
+        var tariff = tarificationRepository.findById(target).filter(t -> t.getAcademicYear() == year)
+                .orElseThrow(() -> new IllegalArgumentException("Тарификация не найдена в выбранном году"));
+        return comparison(file, target, persistenceService.planTarification(parsed.rows, tariff));
+    }
+
+    @Transactional
+    public ImportReportDto importFile(MultipartFile file, Integer academicYear, String tarificationName,
+                                      String importedBy, Long target, String version) {
         ParseResult parsed = parse(file);
         log.info("Импорт тарификации: файл {}, год {}, лист «{}», строк {}, предупреждений {}{}",
                 file.getOriginalFilename(), academicYear, parsed.sheetName, parsed.rows.size(), parsed.warnings.size(),
                 parsed.fatalError != null ? ", ОШИБКА: " + parsed.fatalError : "");
         parsed.warnings.stream().limit(20).forEach(w -> log.info("Импорт тарификации: строка {} — {}",
                 w.getRowNumber(), w.getMessage()));
+        if (parsed.rows.isEmpty() && parsed.fatalError == null) {
+            parsed.fatalError = "В тарификации нет распознанных строк с часами.";
+        }
         if (parsed.fatalError != null) {
             return ImportReportDto.builder()
                     .success(false)
@@ -74,26 +108,18 @@ public class TarificationImportService {
         String name = tarificationName != null && !tarificationName.isBlank()
                 ? tarificationName.trim()
                 : (originalFileName != null ? originalFileName : "Тарификация " + academicYear);
-        Tarification tarification = tarificationRepository.findByAcademicYearOrderByImportedAtDesc(academicYear).stream()
-                .filter(t -> name.equalsIgnoreCase(t.getName())
-                        || (originalFileName != null && originalFileName.equalsIgnoreCase(t.getSourceFileName())))
-                .findFirst()
-                .orElse(null);
-        boolean reimport = tarification != null;
-        if (reimport) {
-            tarification.setImportedBy(importedBy);
-            tarification = tarificationRepository.save(tarification);
-        } else {
-            tarification = tarificationRepository.save(Tarification.builder()
-                    .name(name)
-                    .academicYear(academicYear)
-                    .sourceFileName(originalFileName)
-                    .importedBy(importedBy)
-                    .build());
+        writeLock.holdUntilCommit();
+        Tarification tarification = target == null ? Tarification.builder().name(name).academicYear(academicYear)
+                .sourceFileName(originalFileName).importedBy(importedBy).build()
+                : tarificationRepository.lockById(target).filter(t -> t.getAcademicYear().equals(academicYear))
+                        .orElseThrow(() -> new IllegalArgumentException("Тарификация не найдена в выбранном году"));
+        var plan = persistenceService.planTarification(parsed.rows, tarification);
+        if (target != null && !comparison(file, target, plan).version().equals(version)) {
+            throw new IllegalStateException("Данные изменились. Повторите сравнение перед обновлением");
         }
-
-        ImportPersistenceService.ImportResult result =
-                persistenceService.applyTarificationRows(parsed.rows, tarification);
+        tarification.setImportedBy(importedBy);
+        tarification = tarificationRepository.save(tarification);
+        ImportPersistenceService.ImportResult result = persistenceService.applyTarificationRows(parsed.rows, tarification, plan);
         for (String kept : result.vacancyKeptWithTeacher) {
             parsed.warnings.add(ImportRowErrorDto.builder()
                     .rowNumber(0)
@@ -114,10 +140,10 @@ public class TarificationImportService {
 
         log.info("Импорт тарификации «{}» (id {}): {} — создано нагрузок {}, обновлено {}, убрано {}, "
                         + "новых преподавателей {}, групп {}, дисциплин {}", tarification.getName(), tarification.getId(),
-                reimport ? "повторный импорт" : "новый", result.createdLoads, result.updatedLoads, result.removedLoads,
+                target == null ? "новая версия" : "обновление", result.createdLoads, result.updatedLoads, result.removedLoads,
                 result.createdTeachers, result.createdGroups, result.createdDisciplines);
         String summary = String.format(Locale.ROOT,
-                (reimport ? "Тарификация «%s» обновлена. " : "Создана тарификация «%s». ")
+                (target == null ? "Создана тарификация «%s». " : "Обновлена тарификация «%s». ")
                         + "Обработано записей: %d. Создано: преподавателей — %d, дисциплин — %d, "
                         + "групп — %d, нагрузок — %d, обновлено нагрузок — %d, убрано отсутствующих в файле — %d.%s",
                 tarification.getName(), parsed.rows.size(), result.createdTeachers, result.createdDisciplines,
@@ -301,6 +327,12 @@ public class TarificationImportService {
                 Integer hours2 = parseNumber(rowCells.get(block.startCol + 2));
                 String control2 = emptyToNull(rowCells.get(block.startCol + 3));
 
+                if ((!rowCells.get(block.startCol).isBlank() && hours1 == null)
+                        || (!rowCells.get(block.startCol + 2).isBlank() && hours2 == null)
+                        || nz(hours1) < 0 || nz(hours2) < 0) {
+                    result.fatalError = "Некорректные часы в строке " + (r + 1) + ", группа " + block.label;
+                    return;
+                }
                 if (nz(hours1) == 0 && nz(hours2) == 0) continue;
 
                 TarificationRow tr = new TarificationRow();
@@ -405,8 +437,11 @@ public class TarificationImportService {
     private Integer parseNumber(String s) {
         if (s == null || s.isBlank()) return null;
         String cleaned = s.trim().replace(',', '.').replace(" ", "");
+        if (cleaned.equals("-") || cleaned.equals("—") || cleaned.equals("–")) return 0;
         try {
-            return (int) Math.round(Double.parseDouble(cleaned));
+            double number = Double.parseDouble(cleaned);
+            if (!Double.isFinite(number) || number < 0 || number > Integer.MAX_VALUE) return null;
+            return (int) Math.round(number);
         } catch (NumberFormatException e) {
             return null;
         }

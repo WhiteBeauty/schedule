@@ -29,6 +29,7 @@ public class SpecialEventService {
     private final LessonInstanceService lessonInstanceService;
     private final LessonInstanceRepository lessonInstanceRepository;
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
+    private final ScheduleWriteLock writeLock;
     private final CalendarSlotFinder slotFinder;
     private final HoursRecalculationService hoursRecalculationService;
     private final SubstitutionRequestRepository substitutionRequestRepository;
@@ -263,6 +264,7 @@ public class SpecialEventService {
     @Transactional
     public Schedule resolveManually(Long eventId, Long teacherLoadId, LocalDate fromDate, LocalDate toDate,
                                     int pairIdx, String classroom) {
+        writeLock.holdUntilCommit();
         SpecialEvent event = specialEventRepository.findById(eventId)
                 .orElseThrow(() -> new IllegalArgumentException("Событие не найдено: " + eventId));
         TeacherLoad load = loadRepository.findById(teacherLoadId)
@@ -270,12 +272,23 @@ public class SpecialEventService {
         if (pairIdx < 0 || pairIdx >= GenerationGrid.pairsPerDay()) {
             throw new IllegalArgumentException("Неверный номер пары: " + (pairIdx + 1));
         }
-        if (!AcademicYearUtil.isWorkDay(toDate) || AcademicYearUtil.isVacation(toDate)) {
+        if (toDate == null || !AcademicYearUtil.isWorkDay(toDate) || AcademicYearUtil.isVacation(toDate)) {
             throw new IllegalStateException(toDate + " — выходной, праздник или каникулы.");
         }
         int academicYear = event.getAcademicYear();
         int week = AcademicYearUtil.academicWeek(toDate, academicYear);
         int semester = AcademicYearUtil.semesterOfDate(toDate);
+        var pending = unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear).stream()
+                .filter(u -> eventId.equals(u.getSpecialEventId()) && teacherLoadId.equals(u.getTeacherLoadId())
+                        && (fromDate == null || fromDate.equals(u.getOriginalDate()))).toList();
+        if (pending.isEmpty() || (fromDate == null && pending.size() != 1)) {
+            throw new IllegalStateException("Выберите исходную пару из списка нерешённых переносов");
+        }
+        var source = pending.get(0);
+        if (AcademicYearUtil.academicYearOf(toDate) != academicYear || !source.belongsTo(semester)
+                || source.getOriginalDate() == null || AcademicYearUtil.semesterOfDate(source.getOriginalDate()) != semester) {
+            throw new IllegalStateException("Перенос между семестрами запрещён");
+        }
 
         CalendarSlotFinder.Calendar calendar = slotFinder.open(academicYear, toDate, toDate);
         Long teacherId = load.getTeacher() != null ? load.getTeacher().getId() : null;
@@ -307,16 +320,12 @@ public class SpecialEventService {
                 .academicWeek(week)
                 .academicYear(academicYear)
                 .semester(semester == 0 ? null : semester)
-                .rescheduledFromDate(fromDate)
+                .rescheduledFromDate(source.getOriginalDate())
                 .rescheduledReason(event.getNote())
                 .specialEventId(event.getId())
                 .build());
 
-        unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear).stream()
-                .filter(u -> eventId.equals(u.getSpecialEventId()) && teacherLoadId.equals(u.getTeacherLoadId())
-                        && (fromDate == null || fromDate.equals(u.getOriginalDate())))
-                .findFirst()
-                .ifPresent(unresolvedRescheduleRepository::delete);
+        unresolvedRescheduleRepository.delete(source);
         return schedule;
     }
 

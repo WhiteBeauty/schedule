@@ -198,7 +198,7 @@ public class CalendarSlotFinder {
                     for (int pairIdx : pairIndexes(s)) {
                         day.add(new Occ(s.getId(), load.getId(),
                                 load.getGroup() != null ? load.getGroup().getId() : null,
-                                teacherId, s.getClassroom(), pairIdx));
+                                teacherId, li == null ? s.getClassroom() : li.effectiveClassroom(), pairIdx));
                     }
                 }
                 byDate.put(d, day);
@@ -207,7 +207,7 @@ public class CalendarSlotFinder {
 
         private static List<Integer> pairIndexes(Schedule s) {
             int exact = GenerationGrid.pairIndex(s.getStartTime());
-            if (exact >= 0) return List.of(exact);
+            if (exact >= 0 && GenerationGrid.end(exact).equals(s.getEndTime())) return List.of(exact);
             List<Integer> result = new ArrayList<>();
             if (s.getStartTime() == null || s.getEndTime() == null) return result;
             for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {

@@ -32,6 +32,8 @@ public class TarificationImportController {
             @RequestParam("file") MultipartFile file,
             @RequestParam(name = "academicYear", required = false) Integer academicYear,
             @RequestParam(name = "name", required = false) String name,
+            @RequestParam(required = false) Long target,
+            @RequestParam(required = false) String version,
             Authentication authentication) {
 
         User user = userRepository.findByEmail(authentication.getName())
@@ -44,8 +46,22 @@ public class TarificationImportController {
         }
 
         int year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
-        ImportReportDto report = tarificationImportService.importFile(file, year, name, adminDisplayName(user));
+        ImportReportDto report = tarificationImportService.importFile(file, year, name, adminDisplayName(user), target, version);
         return ResponseEntity.ok(report);
+    }
+
+    @PostMapping("/api/import/tarification/preview")
+    public ResponseEntity<?> preview(@RequestParam MultipartFile file, @RequestParam int academicYear,
+                                     @RequestParam Long target, Authentication authentication) {
+        if (userRepository.findByEmail(authentication.getName()).orElseThrow().getRole() != User.Role.ADMIN) {
+            return ResponseEntity.status(403).build();
+        }
+        return ResponseEntity.ok(tarificationImportService.previewUpdate(file, academicYear, target));
+    }
+
+    @org.springframework.web.bind.annotation.ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class})
+    public ResponseEntity<?> invalid(RuntimeException e) {
+        return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
     }
 
     @GetMapping("/api/tarifications")

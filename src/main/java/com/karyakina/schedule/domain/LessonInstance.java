@@ -51,6 +51,11 @@ public class LessonInstance {
     private Teacher actualTeacher;
 
     private String note;
+    private String classroomOverride;
+
+    public String effectiveClassroom() {
+        return classroomOverride == null ? schedule.getClassroom() : classroomOverride;
+    }
 
     private LocalDateTime confirmedAt;
     private LocalDateTime cancelledAt;

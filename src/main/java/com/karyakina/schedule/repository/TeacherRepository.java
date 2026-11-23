@@ -10,6 +10,10 @@ import java.util.Optional;
 
 @Repository
 public interface TeacherRepository extends JpaRepository<Teacher, Long> {
+    @org.springframework.data.jpa.repository.Lock(jakarta.persistence.LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select t from Teacher t where t.id = :id")
+    java.util.Optional<Teacher> lockById(@org.springframework.data.repository.query.Param("id") Long id);
+
 
     @EntityGraph(attributePaths = {"user"})
     List<Teacher> findAll();

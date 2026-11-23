@@ -11,6 +11,7 @@ public record RescheduleResultDTO(
         LocalDate startDate,
         LocalDate endDate,
         int affectedLessons,
+        int listedLessons,
         List<Substitution> substitutions,
         List<Moved> moved,
         List<Unresolved> unresolved,
@@ -64,7 +65,7 @@ public record RescheduleResultDTO(
 
     public static RescheduleResultDTO failed(Long teacherId, LocalDate from, LocalDate to,
                                              MissingResourceRequest problem) {
-        return new RescheduleResultDTO(null, teacherId, null, from, to, 0,
+        return new RescheduleResultDTO(null, teacherId, null, from, to, 0, 0,
                 List.of(), List.of(), List.of(), List.of(problem), List.of());
     }
 }

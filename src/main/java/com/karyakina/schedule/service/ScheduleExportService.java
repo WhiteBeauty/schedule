@@ -1,8 +1,7 @@
 package com.karyakina.schedule.service;
 
-import com.karyakina.schedule.domain.Schedule;
+import com.karyakina.schedule.dto.MonthLessonDto;
 import com.karyakina.schedule.domain.StudyGroup;
-import com.karyakina.schedule.repository.ScheduleRepository;
 import com.karyakina.schedule.repository.StudyGroupRepository;
 import com.karyakina.schedule.service.generator.GenerationGrid;
 import lombok.RequiredArgsConstructor;
@@ -13,7 +12,6 @@ import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.WeekFields;
 import java.util.*;
@@ -22,9 +20,8 @@ import java.util.*;
 @RequiredArgsConstructor
 public class ScheduleExportService {
 
-    private final ScheduleRepository scheduleRepository;
     private final StudyGroupRepository groupRepository;
-    private final LessonInstanceService lessonInstanceService;
+    private final MonthScheduleService calendar;
 
     private static final String[] MONTH_GENITIVE = {
             "", "января", "февраля", "марта", "апреля", "мая", "июня",
@@ -32,20 +29,15 @@ public class ScheduleExportService {
     };
 
     public byte[] exportMonth(int academicYear, int month, String orgName, String directorName) throws IOException {
-        LocalDate monthStart = LocalDate.of(academicYear, month, 1);
+        LocalDate monthStart = LocalDate.of(month >= 9 ? academicYear : academicYear + 1, month, 1);
         LocalDate monthEnd = monthStart.withDayOfMonth(monthStart.lengthOfMonth());
 
         List<StudyGroup> groups = new ArrayList<>(groupRepository.findAll());
         groups.sort(Comparator.comparing(StudyGroup::getName, Comparator.nullsLast(String::compareTo)));
 
-        List<Schedule> schedules = scheduleRepository.findByAcademicYear(academicYear);
-        Map<String, List<Schedule>> byGroupDayPair = new HashMap<>();
-        for (Schedule s : schedules) {
-            if (s.getTeacherLoad() == null || s.getTeacherLoad().getGroup() == null) continue;
-            int pairIdx = GenerationGrid.pairIndex(s.getStartTime());
-            if (pairIdx < 0) continue;
-            String key = s.getTeacherLoad().getGroup().getId() + "|" + s.getDayOfWeek() + "|" + pairIdx;
-            byGroupDayPair.computeIfAbsent(key, k -> new ArrayList<>()).add(s);
+        Map<String, MonthLessonDto> lessons = new HashMap<>();
+        for (var lesson : calendar.getRange(monthStart, monthEnd, academicYear, null, null, false).lessons()) {
+            if (lesson.pairNumber() != null) lessons.put(lesson.date() + "|" + lesson.groupId() + "|" + lesson.pairNumber(), lesson);
         }
 
         try (XSSFWorkbook workbook = new XSSFWorkbook();
@@ -68,7 +60,7 @@ public class ScheduleExportService {
                     sheetIndex++;
                     String sheetName = sheetTitle(daysInMonth, sheetIndex);
                     Sheet sheet = workbook.createSheet(sheetName);
-                    buildWeekSheet(sheet, styles, daysInMonth, groups, byGroupDayPair, academicYear,
+                    buildWeekSheet(sheet, styles, daysInMonth, groups, lessons, monthStart.getYear(),
                             orgName, directorName);
                 }
                 weekCursor = weekCursor.plusWeeks(1);
@@ -98,7 +90,7 @@ public class ScheduleExportService {
     }
 
     private void buildWeekSheet(Sheet sheet, Styles styles, List<LocalDate> days, List<StudyGroup> groups,
-                                Map<String, List<Schedule>> byGroupDayPair, int academicYear,
+                                Map<String, MonthLessonDto> lessons, int academicYear,
                                 String orgName, String directorName) {
         int pairsPerDay = GenerationGrid.pairsPerDay();
         int groupCols = groups.size() * 2;
@@ -154,7 +146,6 @@ public class ScheduleExportService {
         row = headerBottom + 1;
 
         for (LocalDate date : days) {
-            int academicWeek = lessonInstanceService.computeAcademicWeek(date, academicYear);
             int dayIdx = GenerationGrid.dayIndex(date.getDayOfWeek());
 
             Row dateRow = sheet.createRow(row);
@@ -175,13 +166,12 @@ public class ScheduleExportService {
                 for (int g = 0; g < groups.size(); g++) {
                     StudyGroup group = groups.get(g);
                     int col = 2 + g * 2;
-                    Schedule found = pickSchedule(byGroupDayPair, group.getId(), date.getDayOfWeek(),
-                            pairIdx, academicWeek);
+                    MonthLessonDto found = lessons.get(date + "|" + group.getId() + "|" + (pairIdx + 1));
                     Cell disciplineCell = lessonRow.createCell(col);
                     Cell roomCell = lessonRow.createCell(col + 1);
                     if (found != null) {
-                        disciplineCell.setCellValue(found.getTeacherLoad().getDiscipline().getName());
-                        roomCell.setCellValue(found.getClassroom() == null ? "" : found.getClassroom());
+                        disciplineCell.setCellValue(found.disciplineName());
+                        roomCell.setCellValue(found.classroom() == null ? "" : found.classroom());
                     }
                     disciplineCell.setCellStyle(styles.dataCell);
                     roomCell.setCellStyle(styles.dataCellCenter);
@@ -219,26 +209,6 @@ public class ScheduleExportService {
             Row dataRowRef = sheet.getRow(r);
             if (dataRowRef != null) dataRowRef.setHeightInPoints(42);
         }
-    }
-
-    private Schedule pickSchedule(Map<String, List<Schedule>> byGroupDayPair, Long groupId, DayOfWeek dayOfWeek,
-                                  int pairIdx, int academicWeek) {
-        List<Schedule> candidates = byGroupDayPair.get(groupId + "|" + dayOfWeek + "|" + pairIdx);
-        if (candidates == null || candidates.isEmpty()) {
-            return null;
-        }
-        for (Schedule s : candidates) {
-            if (s.getAcademicWeek() != null && s.getAcademicWeek() == academicWeek) {
-                return s;
-            }
-        }
-        for (Schedule s : candidates) {
-            if (s.getAcademicWeek() != null) continue;
-            if (s.getActiveFromWeek() != null && academicWeek < s.getActiveFromWeek()) continue;
-            if (s.getActiveUntilWeek() != null && academicWeek > s.getActiveUntilWeek()) continue;
-            return s;
-        }
-        return null;
     }
 
     private int mergedTitleRow(Sheet sheet, Styles styles, int row, int lastCol, String text, CellStyle style) {

@@ -19,6 +19,8 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import com.karyakina.schedule.util.AcademicYearUtil;
+import com.karyakina.schedule.util.ScheduleOccurrence;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -40,6 +42,8 @@ public class ScheduleService {
     private final SpecialEventRepository specialEventRepository;
     private final PlatformTransactionManager transactionManager;
     private final ScheduleWriteLock writeLock;
+    private final java.time.Clock clock;
+    private final MonthScheduleService calendar;
     private final ReentrantLock deductLock = new ReentrantLock();
 
     public List<Schedule> findByYear(Integer year) {
@@ -67,96 +71,73 @@ public class ScheduleService {
         return result;
     }
 
-    private static final int GROUP_MAX_WEEKLY_PAIRS = 18;
-
-    private static boolean sameSemester(Schedule s, Integer semester) {
-        return semester == null || s.getSemester() == null || s.getSemester().equals(semester);
-    }
-
-    private void validateGroupWeeklyLimit(Long groupId, Integer academicWeek, Integer academicYear,
-                                          Integer semester, Long excludeScheduleId) {
-        long count = scheduleRepository.findByAcademicYear(academicYear).stream()
-                .filter(s -> s.getTeacherLoad() != null && s.getTeacherLoad().getGroup() != null
-                        && s.getTeacherLoad().getGroup().getId().equals(groupId))
-                .filter(s -> excludeScheduleId == null || !excludeScheduleId.equals(s.getId()))
-                .filter(s -> sameSemester(s, semester))
-                .filter(s -> academicWeek == null ? s.getAcademicWeek() == null
-                        : (s.getAcademicWeek() == null || academicWeek.equals(s.getAcademicWeek())))
-                .filter(s -> academicWeek == null || ((s.getActiveFromWeek() == null || s.getActiveFromWeek() <= academicWeek)
-                        && (s.getActiveUntilWeek() == null || s.getActiveUntilWeek() >= academicWeek)))
-                .count();
-        if (count >= GROUP_MAX_WEEKLY_PAIRS) {
-            throw new IllegalStateException("У группы уже " + GROUP_MAX_WEEKLY_PAIRS
-                    + " пар в неделю — это максимум по правилам, добавить ещё одну нельзя.");
+    private void validateSlot(Schedule proposed, Long excludedId) {
+        TeacherLoad load = proposed.getTeacherLoad();
+        int year = proposed.getAcademicYear();
+        int semester = proposed.getSemester();
+        if (semester != 1 && semester != 2) throw new IllegalStateException("Выберите семестр");
+        if (!proposed.getStartTime().isBefore(proposed.getEndTime())) {
+            throw new IllegalStateException("Время окончания должно быть позже начала");
         }
-    }
-
-    private void validateNoConflict(Long teacherLoadId, DayOfWeek dayOfWeek, LocalTime startTime,
-                                    String classroom, Integer academicWeek, Integer academicYear,
-                                    Integer semester, Long excludeScheduleId) {
-        TeacherLoad load = loadRepository.findById(teacherLoadId)
-                .orElseThrow(() -> new RuntimeException("TeacherLoad not found: " + teacherLoadId));
-        Long teacherId = load.getTeacher() != null ? load.getTeacher().getId() : null;
-        Long groupId = load.getGroup() != null ? load.getGroup().getId() : null;
-
-        List<Schedule> sameSlot = scheduleRepository.findByAcademicYear(academicYear).stream()
-                .filter(s -> excludeScheduleId == null || !excludeScheduleId.equals(s.getId()))
-                .filter(s -> s.getDayOfWeek() == dayOfWeek && s.getStartTime().equals(startTime))
-                .filter(s -> sameSemester(s, semester))
-                .filter(s -> s.getAcademicWeek() == null || academicWeek == null
-                        || academicWeek.equals(s.getAcademicWeek()))
-                .toList();
-
-        for (Schedule other : sameSlot) {
-            if (teacherId != null && other.getTeacherLoad() != null && other.getTeacherLoad().getTeacher() != null
-                    && teacherId.equals(other.getTeacherLoad().getTeacher().getId())) {
-                throw new IllegalStateException("Преподаватель " + other.getTeacherLoad().getTeacher().getFullName()
-                        + " уже ведёт другую пару в это время (" + dayLabel(dayOfWeek) + ", " + startTime + ").");
+        if (proposed.getClassroom() == null || proposed.getClassroom().isBlank()) {
+            throw new IllegalStateException("Укажите аудиторию");
+        }
+        Integer week = proposed.getAcademicWeek();
+        LocalDate first = AcademicYearUtil.semesterStart(semester, year);
+        LocalDate last = AcademicYearUtil.semesterEnd(semester, year);
+        if (week != null) {
+            LocalDate date = ScheduleOccurrence.dateOf(year, week, proposed.getDayOfWeek());
+            if (date.isBefore(first) || date.isAfter(last) || AcademicYearUtil.isVacation(date)) {
+                throw new IllegalStateException("Дата пары должна быть учебным днём её семестра");
             }
-            if (groupId != null && other.getTeacherLoad() != null && other.getTeacherLoad().getGroup() != null
-                    && groupId.equals(other.getTeacherLoad().getGroup().getId())) {
-                throw new IllegalStateException("У группы " + other.getTeacherLoad().getGroup().getName()
-                        + " уже есть другая пара в это время (" + dayLabel(dayOfWeek) + ", " + startTime + ").");
+        }
+        var published = calendar.getRange(first, last, year, null, null, false).lessons();
+        java.util.Map<LocalDate, List<com.karyakina.schedule.dto.MonthLessonDto>> days = new java.util.HashMap<>();
+        java.util.Map<Integer, Integer> groupWeeks = new java.util.HashMap<>();
+        Long groupId = load.getGroup().getId();
+        for (var lesson : published) {
+            if (excludedId != null && excludedId.equals(lesson.scheduleId())) continue;
+            days.computeIfAbsent(lesson.date(), ignored -> new ArrayList<>()).add(lesson);
+            if (groupId.equals(lesson.groupId())) groupWeeks.merge(AcademicYearUtil.academicWeek(lesson.date(), year), 1, Integer::sum);
+        }
+        for (LocalDate date = first.with(java.time.temporal.TemporalAdjusters.nextOrSame(proposed.getDayOfWeek()));
+             !date.isAfter(last); date = date.plusWeeks(1)) {
+            if (AcademicYearUtil.isVacation(date) || !ScheduleOccurrence.occursOn(proposed, date, year)) continue;
+            if (groupWeeks.getOrDefault(AcademicYearUtil.academicWeek(date, year), 0) >= CalendarSlotFinder.weekCap(load.getGroup())) {
+                throw new IllegalStateException("Достигнут недельный лимит группы");
             }
-            if (classroom != null && !classroom.isBlank() && classroom.equals(other.getClassroom())) {
-                throw new IllegalStateException("Аудитория " + classroom
-                        + " уже занята в это время (" + dayLabel(dayOfWeek) + ", " + startTime + ").");
+            for (var other : days.getOrDefault(date, List.of())) {
+                if (!ScheduleOccurrence.overlaps(proposed.getStartTime(), proposed.getEndTime(),
+                        LocalTime.parse(other.startTime()), LocalTime.parse(other.endTime()))) continue;
+                if (groupId.equals(other.groupId())) throw new IllegalStateException("У группы уже есть пара в это время");
+                if (load.getTeacher().getId().equals(other.actualTeacherId())) throw new IllegalStateException("Преподаватель уже занят");
+                if (proposed.getClassroom().trim().equalsIgnoreCase(other.classroom().trim())) throw new IllegalStateException("Аудитория уже занята");
             }
         }
     }
 
     // пары этой нагрузки которые совпадут с парами другого преподавателя если передать нагрузку
     public List<String> teacherSlotConflicts(TeacherLoad load, com.karyakina.schedule.domain.Teacher teacher) {
-        List<Schedule> own = scheduleRepository.findByTeacherLoadId(load.getId());
-        if (own.isEmpty()) return List.of();
-        List<Schedule> others = scheduleRepository.findByTeacherLoadTeacherIdAndAcademicYear(teacher.getId(),
-                load.getAcademicYear());
-        List<String> conflicts = new ArrayList<>();
-        for (Schedule s : own) {
-            for (Schedule o : others) {
-                if (o.getTeacherLoad() == null || o.getTeacherLoad().getId().equals(load.getId())) continue;
-                if (s.getDayOfWeek() != o.getDayOfWeek() || !s.getStartTime().equals(o.getStartTime())) continue;
-                if (s.getSemester() != null && o.getSemester() != null && !s.getSemester().equals(o.getSemester())) continue;
-                if (s.getAcademicWeek() != null && o.getAcademicWeek() != null
-                        && !s.getAcademicWeek().equals(o.getAcademicWeek())) continue;
-                int sFrom = s.getActiveFromWeek() == null ? Integer.MIN_VALUE : s.getActiveFromWeek();
-                int sTo = s.getActiveUntilWeek() == null ? Integer.MAX_VALUE : s.getActiveUntilWeek();
-                int oFrom = o.getActiveFromWeek() == null ? Integer.MIN_VALUE : o.getActiveFromWeek();
-                int oTo = o.getActiveUntilWeek() == null ? Integer.MAX_VALUE : o.getActiveUntilWeek();
-                if (sFrom > oTo || oFrom > sTo) continue;
-                conflicts.add(dayLabel(s.getDayOfWeek()) + " " + s.getStartTime() + " ("
-                        + o.getTeacherLoad().getDiscipline().getName() + ", " + o.getTeacherLoad().getGroup().getName() + ")");
+        var ownIds = scheduleRepository.findByTeacherLoadId(load.getId()).stream()
+                .map(Schedule::getId).collect(java.util.stream.Collectors.toSet());
+        if (ownIds.isEmpty()) return List.of();
+        int year = load.getAcademicYear();
+        var lessons = calendar.getRange(AcademicYearUtil.semesterStart(1, year),
+                AcademicYearUtil.semesterEnd(2, year), year, null, null, false).lessons();
+        var otherDates = lessons.stream().filter(l -> !ownIds.contains(l.scheduleId())
+                && teacher.getId().equals(l.actualTeacherId())).collect(java.util.stream.Collectors.groupingBy(
+                        com.karyakina.schedule.dto.MonthLessonDto::date));
+        var conflicts = new java.util.LinkedHashSet<String>();
+        for (var row : lessons) {
+            if (!ownIds.contains(row.scheduleId()) || !row.status().equals("PLANNED")) continue;
+            for (var other : otherDates.getOrDefault(row.date(), List.of())) {
+                if (ScheduleOccurrence.overlaps(LocalTime.parse(row.startTime()), LocalTime.parse(row.endTime()),
+                        LocalTime.parse(other.startTime()), LocalTime.parse(other.endTime()))) {
+                    conflicts.add(row.date() + " " + row.startTime() + " (" + other.disciplineName() + ", " + other.groupName() + ")");
+                }
             }
         }
-        return conflicts;
-    }
-
-    private String dayLabel(DayOfWeek d) {
-        return switch (d) {
-            case MONDAY -> "понедельник"; case TUESDAY -> "вторник"; case WEDNESDAY -> "среда";
-            case THURSDAY -> "четверг"; case FRIDAY -> "пятница"; case SATURDAY -> "суббота";
-            case SUNDAY -> "воскресенье";
-        };
+        return List.copyOf(conflicts);
     }
 
     @Transactional
@@ -178,6 +159,8 @@ public class ScheduleService {
                                    Integer semester) {
         TeacherLoad load = loadRepository.findById(teacherLoadId)
                 .orElseThrow(() -> new RuntimeException("TeacherLoad not found: " + teacherLoadId));
+        writeLock.holdUntilCommit();
+        if (!academicYear.equals(load.getAcademicYear())) throw new IllegalStateException("Нагрузка относится к другому учебному году");
         if (load.getTeacher() == null) {
             throw new IllegalStateException("У нагрузки «" + load.getDiscipline().getName() + "» ("
                     + load.getGroup().getName() + ") не назначен преподаватель (вакансия). "
@@ -185,13 +168,15 @@ public class ScheduleService {
         }
 
         if (semester == null) {
-            semester = academicWeek != null ? semesterOfWeek(academicWeek, academicYear)
+            semester = academicWeek != null ? AcademicYearUtil.semesterOfDate(ScheduleOccurrence.dateOf(academicYear, academicWeek, dayOfWeek))
                     : com.karyakina.schedule.util.AcademicYearUtil.getCurrentSemester();
         }
 
-        validateGroupWeeklyLimit(load.getGroup().getId(), academicWeek, academicYear, semester, null);
-        validateNoConflict(teacherLoadId, dayOfWeek, startTime, classroom, academicWeek, academicYear, semester, null);
-
+        Integer termHours = semester == 1 ? load.getFirstSemesterHours() : load.getSecondSemesterHours();
+        Integer otherTermHours = semester == 1 ? load.getSecondSemesterHours() : load.getFirstSemesterHours();
+        if (termHours != null && termHours == 0 && otherTermHours != null && otherTermHours > 0) {
+            throw new IllegalStateException("Для этой нагрузки часы запланированы в другом семестре");
+        }
         if (load.getHoursPerWeek() == null || load.getHoursPerWeek() <= 0) {
             int planned = load.getPlannedHours() != null ? load.getPlannedHours() : 0;
             int weekly = planned > 0
@@ -212,6 +197,7 @@ public class ScheduleService {
                 .semester(semester)
                 .build();
 
+        validateSlot(schedule, null);
         return scheduleRepository.save(schedule);
     }
 
@@ -220,24 +206,85 @@ public class ScheduleService {
         scheduleRepository.deleteById(id);
     }
 
+    public record EditPlan(Schedule before, Schedule after, LocalDate effectiveDate, boolean split) {
+        public String version() {
+            return java.util.UUID.nameUUIDFromBytes((key(before) + "|" + key(after) + "|" + effectiveDate)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        }
+        private String key(Schedule row) {
+            return java.util.Arrays.asList(row.getId(), row.getDayOfWeek(), row.getStartTime(), row.getEndTime(),
+                    row.getClassroom(), row.getAcademicWeek(), row.getSemester(), row.getActiveFromWeek(),
+                    row.getActiveUntilWeek(), row.getTeacherLoad().getId(), row.getTeacherLoad().getTeacher().getId()).toString();
+        }
+    }
+
+    public EditPlan previewEdit(Long id, DayOfWeek day, LocalTime start, LocalTime end, String room, Integer week) {
+        Schedule old = scheduleRepository.findById(id).orElseThrow(() -> new IllegalStateException("Пара не найдена"));
+        int year = old.getAcademicYear();
+        LocalDate today = LocalDate.now(clock);
+        LocalDate oldDate = old.getAcademicWeek() == null ? null :
+                ScheduleOccurrence.dateOf(year, old.getAcademicWeek(), old.getDayOfWeek());
+        int semester = old.getSemester() != null ? old.getSemester() : oldDate != null
+                ? AcademicYearUtil.semesterOfDate(oldDate) : AcademicYearUtil.getCurrentSemester();
+        LocalDate first = AcademicYearUtil.semesterStart(semester, year);
+        LocalDate last = AcademicYearUtil.semesterEnd(semester, year);
+        if (last.isBefore(today) || (oldDate != null && oldDate.atTime(old.getStartTime()).isBefore(java.time.LocalDateTime.now(clock)))) {
+            throw new IllegalStateException("Прошедшие пары доступны только для просмотра");
+        }
+        LocalDate effective = first.isAfter(today) ? first : today.with(java.time.temporal.TemporalAdjusters.next(DayOfWeek.MONDAY));
+        if (old.getActiveFromWeek() != null) {
+            LocalDate lower = ScheduleOccurrence.dateOf(year, old.getActiveFromWeek(), DayOfWeek.MONDAY);
+            if (lower.isAfter(effective)) effective = lower;
+        }
+        int firstWeek = AcademicYearUtil.academicWeek(effective, year);
+        boolean split = oldDate == null && !first.isAfter(today)
+                && (old.getActiveFromWeek() == null || old.getActiveFromWeek() < firstWeek);
+        Schedule next = old.toBuilder().dayOfWeek(day).startTime(start).endTime(end).classroom(room.trim())
+                .academicWeek(week).semester(semester).build();
+        if (week != null) {
+            LocalDate target = ScheduleOccurrence.dateOf(year, week, day);
+            if (target.isBefore(first) || target.isAfter(last)) throw new IllegalStateException("Перенос между семестрами запрещён");
+            if (target.atTime(start).isBefore(java.time.LocalDateTime.now(clock)) || (split && target.isBefore(effective))) {
+                throw new IllegalStateException("Дата переноса должна быть в будущем периоде изменения");
+            }
+            if (old.getActiveFromWeek() != null && week < old.getActiveFromWeek()
+                    || old.getActiveUntilWeek() != null && week > old.getActiveUntilWeek()) {
+                throw new IllegalStateException("Неделя вне срока действия пары");
+            }
+            effective = target;
+        } else {
+            if (effective.isAfter(last) || old.getActiveUntilWeek() != null && firstWeek > old.getActiveUntilWeek()) {
+                throw new IllegalStateException("В этом семестре больше нет доступных недель");
+            }
+            next.setActiveFromWeek(firstWeek);
+        }
+        if (split) next.setId(null);
+        validateSlot(next, id);
+        return new EditPlan(old, next, effective, split);
+    }
+
     @Transactional
-    public Schedule updateSchedule(Long id, DayOfWeek dayOfWeek, LocalTime startTime,
-                                   LocalTime endTime, String classroom, Integer academicWeek) {
-        Schedule schedule = scheduleRepository.findById(id)
-                .orElseThrow(() -> new RuntimeException("Schedule not found: " + id));
+    public Schedule updateSchedule(Long id, DayOfWeek day, LocalTime start, LocalTime end, String room, Integer week) {
+        return updateSchedule(id, day, start, end, room, week, null);
+    }
 
-        validateGroupWeeklyLimit(schedule.getTeacherLoad().getGroup().getId(), academicWeek,
-                schedule.getAcademicYear(), schedule.getSemester(), schedule.getId());
-        validateNoConflict(schedule.getTeacherLoad().getId(), dayOfWeek, startTime, classroom,
-                academicWeek, schedule.getAcademicYear(), schedule.getSemester(), schedule.getId());
-
-        schedule.setDayOfWeek(dayOfWeek);
-        schedule.setStartTime(startTime);
-        schedule.setEndTime(endTime);
-        schedule.setClassroom(classroom);
-        schedule.setAcademicWeek(academicWeek);
-
-        return scheduleRepository.save(schedule);
+    @Transactional
+    public Schedule updateSchedule(Long id, DayOfWeek day, LocalTime start, LocalTime end, String room, Integer week, String version) {
+        writeLock.holdUntilCommit();
+        EditPlan plan = previewEdit(id, day, start, end, room, week);
+        if (version != null && !plan.version().equals(version)) throw new IllegalStateException("Расписание изменилось. Повторите сравнение");
+        Schedule old = plan.before();
+        LocalDate boundary = plan.split() && week != null
+                ? LocalDate.now(clock).with(java.time.temporal.TemporalAdjusters.next(DayOfWeek.MONDAY)) : plan.effectiveDate();
+        lessonInstanceService.prepareTemplateEdit(id, boundary, plan.split());
+        if (old.getSemester() == null && old.getAcademicWeek() == null && (!plan.split() || plan.after().getSemester() == 1)) {
+            scheduleRepository.save(old.toBuilder().id(null).semester(3 - plan.after().getSemester()).build());
+        }
+        if (plan.split()) {
+            old.setActiveUntilWeek(AcademicYearUtil.academicWeek(boundary, old.getAcademicYear()) - 1);
+            scheduleRepository.save(old);
+        }
+        return scheduleRepository.save(plan.after());
     }
 
     public boolean isTeacherSickOnDate(Long teacherId, LocalDate date) {
@@ -257,17 +304,19 @@ public class ScheduleService {
     }
 
     private void deductLocked(Integer academicYear) {
-        java.time.LocalDateTime now = java.time.LocalDateTime.now();
+        java.time.LocalDateTime now = java.time.LocalDateTime.now(clock);
         LocalDate today = now.toLocalDate();
         int semester = com.karyakina.schedule.util.AcademicYearUtil.getCurrentSemester();
-        LocalDate semesterStart = com.karyakina.schedule.util.AcademicYearUtil.semesterStart(semester, academicYear);
-        LocalDate from = semesterStart.isAfter(today) ? today : semesterStart;
+        LocalDate from = AcademicYearUtil.semesterStart(1, academicYear);
+        LocalDate last = AcademicYearUtil.semesterEnd(2, academicYear);
+        LocalDate until = today.isBefore(last) ? today : last;
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
 
         int confirmed = 0;
         int cancelled = 0;
         int failedDays = 0;
-        for (LocalDate date = from; !date.isAfter(today); date = date.plusDays(1)) {
+        for (LocalDate date = from; !date.isAfter(until); date = date.plusDays(1)) {
+            if (AcademicYearUtil.isVacation(date)) continue;
             LocalDate day = date;
             try {
                 DayResult result = tx.execute(status -> deductDay(day, academicYear, now));
@@ -339,7 +388,7 @@ public class ScheduleService {
         return null;
     }
 
-    @Scheduled(cron = "0 */15 6-23 * * *")
+    @Scheduled(cron = "${app.auto-deduct-cron:0 */15 6-23 * * *}")
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void scheduledAutoDeduct() {
         // списание после сохранения ещё идёт значит оно и так всё засчитает

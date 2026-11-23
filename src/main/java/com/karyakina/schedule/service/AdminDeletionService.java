@@ -18,6 +18,7 @@ import java.util.stream.Collectors;
 @Slf4j
 public class AdminDeletionService {
 
+    private final ScheduleTicketRepository ticketRepository;
     private final TeacherRepository teacherRepository;
     private final DisciplineRepository disciplineRepository;
     private final StudyGroupRepository groupRepository;
@@ -65,7 +66,15 @@ public class AdminDeletionService {
         curatorshipRepository.deleteAll(curatorshipRepository.findByTeacherId(teacherId));
         notificationRepository.deleteAll(notificationRepository.findByRecipientTeacherIdOrderByCreatedAtDesc(teacherId));
 
-        userRepository.findByTeacherId(teacherId).ifPresent(userRepository::delete);
+        userRepository.findByTeacherId(teacherId).ifPresent(user -> {
+            teacher.setUser(null);
+            if (user.getRole() == User.Role.ADMIN) {
+                user.setTeacher(null);
+                userRepository.saveAndFlush(user);
+            } else {
+                userRepository.delete(user);
+            }
+        });
 
         teacherRepository.delete(teacher);
         log.info("Преподаватель полностью удалён: {} (id={})", teacher.getFullName(), teacherId);
@@ -378,6 +387,7 @@ public class AdminDeletionService {
 
     @Transactional
     public WipeDatabaseResultDto wipeAllExceptAdmins() {
+        ticketRepository.deleteAllInBatch();
         int substitutionRequests = (int) substitutionRequestRepository.count();
         substitutionRequestRepository.deleteAllInBatch();
 
@@ -411,11 +421,8 @@ public class AdminDeletionService {
         int notifications = (int) notificationRepository.count();
         notificationRepository.deleteAllInBatch();
 
-        List<User> nonAdminUsers = userRepository.findAll().stream()
-                .filter(u -> u.getRole() != User.Role.ADMIN)
-                .collect(Collectors.toList());
-        int deletedUsers = nonAdminUsers.size();
-        userRepository.deleteAll(nonAdminUsers);
+        userRepository.detachTeacherProfiles(User.Role.ADMIN);
+        int deletedUsers = userRepository.deleteExceptRole(User.Role.ADMIN);
 
         int teachers = (int) teacherRepository.count();
         teacherRepository.deleteAllInBatch();

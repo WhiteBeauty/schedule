@@ -941,6 +941,8 @@ document.getElementById('exportMonthConfirmBtn').addEventListener('click', () =>
     closeExportMonthModal();
 });
 
+let reviewedGeneration = null;
+
 async function generateSchedule(persist) {
     const year = document.getElementById('yearSelect').value;
     const btnLabel = persist ? 'Применяем...' : 'Считаем...';
@@ -948,7 +950,12 @@ async function generateSchedule(persist) {
     if (applyBtn) applyBtn.disabled = true;
 
     try {
-        const res = await fetch(`/api/schedule-generation/${persist ? 'apply' : 'preview'}?academicYear=${year}`, {
+        const query = new URLSearchParams({academicYear: year});
+        if (persist && reviewedGeneration?.year === year) {
+            query.set('sessionId', reviewedGeneration.id);
+            query.set('version', reviewedGeneration.version);
+        }
+        const res = await fetch('/api/schedule-generation/' + (persist ? 'apply' : 'preview') + '?' + query, {
             method: 'POST'
         });
         if (!res.ok) {
@@ -956,8 +963,9 @@ async function generateSchedule(persist) {
             return;
         }
         const result = await res.json();
-        renderGenerationResult(result, persist);
-        if (persist) { loadSchedule(); showToast('Расписание применено и сохранено', 'success'); }
+        reviewedGeneration = result.version ? {year, id: result.sessionId, version: result.version} : null;
+        renderGenerationResult(result, result.persisted);
+        if (result.persisted) { loadSchedule(); showToast('Расписание применено и сохранено', 'success'); }
     } catch (e) {
         showToast('Ошибка автосоставления: ' + e.message, 'danger');
     } finally {
@@ -975,6 +983,11 @@ function renderGenerationResult(result, wasApplied) {
         `расставлено пар — <b>${result.placedLessons}</b>, ` +
         `нагрузок с нерешёнными конфликтами — <b>${result.unresolvedLoads}</b>`;
 
+    for (const change of result.comparison || []) {
+        const line = document.createElement('p');
+        line.textContent = change;
+        summary.append(line);
+    }
     const capacityWrap = document.getElementById('generationCapacityWarnings');
     capacityWrap.innerHTML = '';
     if (result.capacityWarnings && result.capacityWarnings.length) {
@@ -1016,41 +1029,17 @@ function renderGenerationResult(result, wasApplied) {
 
     const dayNames = {'MONDAY':'Пн','TUESDAY':'Вт','WEDNESDAY':'Ср','THURSDAY':'Чт','FRIDAY':'Пт'};
     const lessonsBody = document.getElementById('generationLessonsBody');
-    lessonsBody.innerHTML = '';
-    const lessons = result.createdSchedules || [];
-    if (lessons.length === 0) {
-        const tr = document.createElement('tr');
-        tr.innerHTML = '<td colspan="6" class="text-muted">Нет пар для отображения</td>';
-        lessonsBody.appendChild(tr);
-    } else {
-        const sorted = [...lessons].sort((a, b) => {
-            const dayOrder = ['MONDAY','TUESDAY','WEDNESDAY','THURSDAY','FRIDAY'];
-            const da = dayOrder.indexOf(a.dayOfWeek), db = dayOrder.indexOf(b.dayOfWeek);
-            if (da !== db) return da - db;
-            if (a.startTime !== b.startTime) return (a.startTime || '').localeCompare(b.startTime || '');
-            const ga = a.teacherLoad && a.teacherLoad.group ? a.teacherLoad.group.name : '';
-            const gb = b.teacherLoad && b.teacherLoad.group ? b.teacherLoad.group.name : '';
-            return ga.localeCompare(gb);
-        });
-        sorted.forEach(s => {
-            const load = s.teacherLoad || {};
-            const discipline = load.discipline ? load.discipline.name : '—';
-            const group = load.group ? load.group.name : '—';
-            const teacher = load.teacher ? load.teacher.fullName : '—';
-            const tr = document.createElement('tr');
-            tr.innerHTML =
-                '<td>' + (dayNames[s.dayOfWeek] || s.dayOfWeek || '—') + '</td>' +
-                '<td>' + (s.startTime || '') + '–' + (s.endTime || '') + '</td>' +
-                '<td>' + escapeHtml(discipline) + '</td>' +
-                '<td>' + escapeHtml(group) + '</td>' +
-                '<td>' + escapeHtml(teacher) + '</td>' +
-                '<td>' + escapeHtml(s.classroom || '—') + '</td>';
-            lessonsBody.appendChild(tr);
-        });
+    lessonsBody.replaceChildren();
+    for (const lesson of result.lessons || []) {
+        const row = lessonsBody.insertRow();
+        for (const field of [lesson.dayName, lesson.startTime + '–' + lesson.endTime, lesson.disciplineName,
+            lesson.groupName, lesson.teacherName, lesson.classroom]) {
+            row.insertCell().textContent = field;
+        }
     }
 
     const applyBtn = document.getElementById('applyGenerationBtn');
-    if (applyBtn) applyBtn.style.display = wasApplied ? 'none' : 'inline-block';
+    if (applyBtn) applyBtn.style.display = wasApplied || !result.version ? 'none' : 'inline-block';
 }
 
 let progressByLoad = {};

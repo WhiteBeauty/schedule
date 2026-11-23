@@ -151,8 +151,7 @@
     <div id="panelTarification" th:style="${importType == 'tarification'} ? '' : 'display:none;'">
         <p class="page-heading-sub" style="margin:0 0 14px;">
             Excel-файл тарификации (лист «Часовка») — годовая сводная таблица часов по преподавателям,
-            дисциплинам и группам с разбивкой на семестры. Группы создаются заново из файла, каждая
-            загрузка сохраняется отдельной записью и не смешивается с предыдущими.
+            дисциплинам и группам с разбивкой на семестры. Загрузка создаёт новую версию. Для обновления существующей выберите её и проверьте изменения.
         </p>
 
         <div class="card" id="tarifStepUpload">
@@ -176,6 +175,8 @@
                     <div class="file-card-meta">.xlsx, .xls</div>
                 </div>
             </div>
+            <label>Назначение загрузки <select id="tarifTarget"><option value="">Создать новую версию</option></select></label>
+            <div id="tarifChanges" aria-live="polite" style="max-height:20rem;overflow:auto"></div>
             <input type="file" id="tarifFileInput" accept=".xlsx,.xls" style="display:none;">
 
             <div style="margin-top:16px; display:flex; gap:10px;">
@@ -206,7 +207,7 @@
         <div class="card" style="margin-top:18px;">
             <div class="card-header"><span class="card-title">Загруженные тарификации</span></div>
             <p class="page-heading-sub" style="margin:0 0 14px;">
-                Каждая загрузка файла сохраняется отдельной записью. Удалить можно только тарификацию,
+                По умолчанию загрузка создаёт отдельную версию. Удалить можно только тарификацию,
                 с которой уже не связана ни одна запись нагрузки (например, если вся нагрузка перешла
                 в более позднюю загрузку того же файла).
             </p>
@@ -630,6 +631,14 @@
             const res = await fetch('/api/tarifications');
             if (!res.ok) throw new Error('status ' + res.status);
             const list = await res.json();
+            const target = document.getElementById('tarifTarget');
+            target.replaceChildren(new Option('Создать новую версию', ''));
+            for (const t of list) {
+                if (String(t.academicYear) === document.getElementById('tarifYearInput').value) {
+                    target.add(new Option('Обновить ' + t.name + ' (№ ' + t.id + ')', t.id));
+                }
+            }
+            invalidateTariffPreview();
             if (!list.length) {
                 tbody.innerHTML = '<tr><td colspan="5"><div class="empty-state" style="padding:20px;"><p class="empty-state-title" style="font-size:14px;">Пока пусто</p></div></td></tr>';
                 return;
@@ -687,7 +696,19 @@
     });
     tarifFileInput.addEventListener('change', () => { if (tarifFileInput.files.length) setTarifFile(tarifFileInput.files[0]); });
 
+    let tarifVersion = null;
+    let tarifSequence = 0;
+    const tarifTarget = document.getElementById('tarifTarget');
+    function invalidateTariffPreview() {
+        tarifSequence++;
+        tarifVersion = null;
+        document.getElementById('tarifChanges').replaceChildren();
+        tarifImportBtn.textContent = tarifTarget.value ? 'Сравнить изменения' : 'Импортировать тарификацию';
+    }
+    tarifTarget.addEventListener('change', invalidateTariffPreview);
+    document.getElementById('tarifYearInput').addEventListener('change', () => { invalidateTariffPreview(); loadTarificationsList(); });
     function setTarifFile(file) {
+        invalidateTariffPreview();
         tarifSelectedFile = file;
         document.getElementById('tarifDropzoneLabel').textContent = 'Выбран файл: ' + file.name;
         tarifImportBtn.disabled = false;
@@ -701,6 +722,7 @@
     });
 
     function tarifResetForm() {
+        invalidateTariffPreview();
         tarifSelectedFile = null;
         tarifFileInput.value = '';
         document.getElementById('tarifDropzoneLabel').textContent = 'Перетащите файл сюда или нажмите, чтобы выбрать';
@@ -720,12 +742,41 @@
         try {
             let url = '/api/import/tarification?academicYear=' + encodeURIComponent(year);
             if (name && name.trim()) url += '&name=' + encodeURIComponent(name.trim());
+            if (tarifTarget.value && !tarifVersion) {
+                const seq = tarifSequence;
+                const response = await fetch('/api/import/tarification/preview?' + new URLSearchParams({
+                    academicYear: year, target: tarifTarget.value
+                }), {method: 'POST', body: formData});
+                const comparison = await response.json();
+                if (seq !== tarifSequence) return;
+                if (!response.ok) throw Error(comparison.error || 'Ошибка проверки файла');
+                const box = document.getElementById('tarifChanges');
+                const heading = document.createElement('h3');
+                heading.textContent = 'Изменения в выбранной тарификации';
+                box.replaceChildren(heading);
+                for (const row of comparison.rows) {
+                    const line = document.createElement('p');
+                    line.textContent = row.action + ' · ' + row.group + ' · ' + row.discipline + ' · ' + row.teacher +
+                        ' · I семестр ' + row.oldAutumn + ' → ' + row.newAutumn + ' ч · II семестр ' +
+                        row.oldSpring + ' → ' + row.newSpring + ' ч';
+                    box.append(line);
+                }
+                tarifVersion = comparison.version;
+                return;
+            }
+            if (tarifTarget.value) url += '&' + new URLSearchParams({target: tarifTarget.value, version: tarifVersion});
             const res = await fetch(url, { method: 'POST', body: formData });
             if (!res.ok) {
-                showToast('Ошибка импорта (код ' + res.status + ')', 'danger');
+                invalidateTariffPreview();
+                const error = await res.json().catch(() => ({}));
+                showToast(error.error || 'Ошибка импорта', 'danger');
                 return;
             }
             const report = await res.json();
+            if (!report.applied) {
+                showToast(report.summary || 'Файл не принят', 'danger');
+                return;
+            }
             showTarifResult(report);
             loadTarificationsList();
             showToast('Импорт завершён', 'success');
@@ -733,7 +784,7 @@
             showToast('Ошибка сети: ' + e.message, 'danger');
         } finally {
             tarifImportBtn.disabled = false;
-            tarifImportBtn.textContent = 'Импортировать тарификацию';
+            tarifImportBtn.textContent = tarifVersion ? 'Применить проверенные изменения' : tarifTarget.value ? 'Сравнить изменения' : 'Импортировать тарификацию';
         }
     });
 

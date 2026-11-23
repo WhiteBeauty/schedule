@@ -23,6 +23,16 @@ public final class ScheduleOccurrence {
                 AcademicYearUtil.semesterOfDate(date));
     }
 
+    public static LocalDate dateOf(int year, int week, java.time.DayOfWeek day) {
+        return LocalDate.of(year, 9, 1).with(java.time.DayOfWeek.MONDAY)
+                .plusWeeks(week - 1L).plusDays(day.getValue() - 1L);
+    }
+
+    public static boolean overlaps(java.time.LocalTime start, java.time.LocalTime end,
+                                   java.time.LocalTime otherStart, java.time.LocalTime otherEnd) {
+        return start.isBefore(otherEnd) && otherStart.isBefore(end);
+    }
+
     public static boolean isRecurring(Schedule s) {
         return s.getAcademicWeek() == null;
     }

@@ -35,44 +35,22 @@ public class DataInitializer implements CommandLineRunner {
     private static final int DEFAULT_CLASSROOM_COUNT = 30;
     private static final int DEFAULT_CLASSROOM_CAPACITY = 25;
 
-    @org.springframework.beans.factory.annotation.Value("${app.initial-admin-password:admin123}")
+    @org.springframework.beans.factory.annotation.Value("${app.initial-admin-email:}")
+    private String initialAdminEmail;
+
+    @org.springframework.beans.factory.annotation.Value("${app.initial-admin-password:}")
     private String initialAdminPassword;
 
-    private static final String GUARANTEED_ADMIN_EMAIL = "elizabethrk@yandex.ru";
-    private static final String GUARANTEED_ADMIN_USERNAME = "elizabethrk";
-    private static final String GUARANTEED_ADMIN_PASSWORD = "123456";
+    @org.springframework.beans.factory.annotation.Value("${app.demo-password:}")
+    private String demoPassword;
 
     @Override
+    @org.springframework.transaction.annotation.Transactional
     public void run(String... args) {
-        log.info("Initializing application data...");
-
-        ensureAdminExists();
+        boolean firstAdmin = bootstrapAdmin();
         ensureDefaultClassrooms();
-
         monthlyRecordService.initializeMonthlyRecordsForAllLoads();
-
-        if (teacherRepository.count() > 0 || userRepository.findByEmail("admin@example.com").isPresent()) {
-            log.info("Data already exists, skipping initialization");
-            return;
-        }
-
-        User admin = User.builder()
-                .username("admin")
-                .email("admin@example.com")
-                .password(passwordEncoder.encode(initialAdminPassword))
-                .role(User.Role.ADMIN)
-                .firstName("Админ")
-                .lastName("Системы")
-                .build();
-        userRepository.save(admin);
-
-        if ("admin123".equals(initialAdminPassword)) {
-            log.warn("=====================================================================");
-            log.warn("ВНИМАНИЕ: используется пароль администратора по умолчанию (admin123).");
-            log.warn("Смените его немедленно после первого входа или задайте переменную");
-            log.warn("окружения INITIAL_ADMIN_PASSWORD перед следующим запуском на пустой БД.");
-            log.warn("=====================================================================");
-        }
+        if (!firstAdmin || demoPassword.isBlank() || teacherRepository.count() > 0) return;
 
         Teacher teacher1 = Teacher.builder()
                 .fullName("Иванов Иван Иванович")
@@ -86,7 +64,7 @@ public class DataInitializer implements CommandLineRunner {
         User user1 = User.builder()
                 .username("ivanov")
                 .email("ivanov@example.com")
-                .password(passwordEncoder.encode("teacher123"))
+                .password(passwordEncoder.encode(demoPassword))
                 .role(User.Role.TEACHER)
                 .teacher(teacher1)
                 .firstName("Иван")
@@ -109,7 +87,7 @@ public class DataInitializer implements CommandLineRunner {
         User user2 = User.builder()
                 .username("petrova")
                 .email("petrova@example.com")
-                .password(passwordEncoder.encode("teacher123"))
+                .password(passwordEncoder.encode(demoPassword))
                 .role(User.Role.TEACHER)
                 .teacher(teacher2)
                 .firstName("Анна")
@@ -132,7 +110,7 @@ public class DataInitializer implements CommandLineRunner {
         User user3 = User.builder()
                 .username("sidorov")
                 .email("sidorov@example.com")
-                .password(passwordEncoder.encode("teacher123"))
+                .password(passwordEncoder.encode(demoPassword))
                 .role(User.Role.TEACHER)
                 .teacher(teacher3)
                 .firstName("Алексей")
@@ -425,29 +403,20 @@ public class DataInitializer implements CommandLineRunner {
         monthlyRecordService.initializeMonthlyRecordsForAllLoads();
 
         log.info("Application data initialization completed");
-        log.info("Admin login: admin@example.com / (см. INITIAL_ADMIN_PASSWORD)");
-        log.info("Guaranteed admin login: " + GUARANTEED_ADMIN_EMAIL + " / " + GUARANTEED_ADMIN_PASSWORD);
-        log.info("Teacher 1 login: ivanov@example.com / teacher123");
-        log.info("Teacher 2 login: petrova@example.com / teacher123");
-        log.info("Teacher 3 login: sidorov@example.com / teacher123");
     }
 
-    private void ensureAdminExists() {
-        User admin = userRepository.findByEmail(GUARANTEED_ADMIN_EMAIL)
-                .orElseGet(() -> {
-                    log.info("Guaranteed admin {} not found, creating...", GUARANTEED_ADMIN_EMAIL);
-                    return userRepository.save(User.builder()
-                            .username(GUARANTEED_ADMIN_USERNAME)
-                            .email(GUARANTEED_ADMIN_EMAIL)
-                            .password(passwordEncoder.encode(GUARANTEED_ADMIN_PASSWORD))
-                            .role(User.Role.ADMIN)
-                            .build());
-                });
-        if (admin.getRole() != User.Role.ADMIN) {
-            log.info("Guaranteed admin {} exists but not ADMIN, promoting...", GUARANTEED_ADMIN_EMAIL);
-            admin.setRole(User.Role.ADMIN);
-            userRepository.save(admin);
+    private boolean bootstrapAdmin() {
+        if (userRepository.existsByRole(User.Role.ADMIN)) return false;
+        if (initialAdminEmail.isBlank() || initialAdminPassword.isBlank()) {
+            throw new IllegalStateException("Для первого администратора задайте INITIAL_ADMIN_EMAIL и INITIAL_ADMIN_PASSWORD");
         }
+        String login = initialAdminEmail.trim();
+        if (userRepository.existsByEmail(login) || userRepository.existsByUsername(login)) {
+            throw new IllegalStateException("Для первого администратора нужен свободный адрес");
+        }
+        userRepository.save(User.builder().email(login).username(login).role(User.Role.ADMIN)
+                .password(passwordEncoder.encode(initialAdminPassword)).build());
+        return true;
     }
 
     public void ensureDefaultClassrooms() {

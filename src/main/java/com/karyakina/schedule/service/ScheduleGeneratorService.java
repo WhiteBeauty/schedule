@@ -66,6 +66,8 @@ public class ScheduleGeneratorService {
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
     private final com.karyakina.schedule.repository.SpecialEventRepository specialEventRepository;
 
+    private final ScheduleWriteLock writeLock;
+
     private static final int APPROX_WEEKS_PER_YEAR = 36;
     private static final int DEFAULT_GROUP_MAX_PAIRS_PER_DAY = 5;
     private static final int GROUP_MAX_WEEKLY_PAIRS = 18;
@@ -78,7 +80,9 @@ public class ScheduleGeneratorService {
     // черновик из окна автосоставления его можно открыть снова если окно закрыли
     @Transactional
     public GenerationResultDTO generateDraft(GenerationRequestDTO request, String adminName) {
-        GenerationResultDTO result = generateInteractive(request, adminName, Set.of());
+        GenerationRequestDTO preview = request == null ? null : new GenerationRequestDTO(request.academicYear(),
+                request.tarificationId(), request.groupIds(), request.manualLoad(), request.grid(), false, request.semester());
+        GenerationResultDTO result = generateInteractive(preview, adminName, Set.of());
         sessionStore.find(result.sessionId()).ifPresent(s -> s.setUserDraft(true));
         return result;
     }
@@ -93,6 +97,42 @@ public class ScheduleGeneratorService {
             draft.put("result", session.getLastResult());
             return draft;
         });
+    }
+
+    public record GroupChange(String group, int before, int after, List<String> teachers) {}
+    public record DraftComparison(java.time.LocalDate effective, List<GroupChange> groups, boolean stale, String version) {}
+
+    @Transactional(readOnly = true)
+    public DraftComparison comparison(String id) {
+        var session = sessionStore.find(id).orElseThrow(() -> new IllegalArgumentException("Черновик устарел"));
+        synchronized (session) {
+            return compare(session);
+        }
+    }
+
+    private String draftVersion(GenerationSessionStore.Session session) {
+        String value = session.getId() + "|" + session.getBaseFingerprint() + "|" + session.getDraft();
+        return java.util.UUID.nameUUIDFromBytes(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    private DraftComparison compare(GenerationSessionStore.Session session) {
+        int semester = resolveSemester(session);
+        var existing = existingFor(session, session.getAcademicYear(), semester);
+        var changes = new ArrayList<GroupChange>();
+        if (session.getLastResult() != null) {
+            var groups = session.getLastResult().successSchedule().stream()
+                    .collect(java.util.stream.Collectors.groupingBy(PlannedLessonDto::groupId));
+            for (var additions : groups.values()) {
+                var first = additions.get(0);
+                int before = (int) existing.stream().filter(s -> s.getAcademicWeek() == null && s.getTeacherLoad() != null
+                        && s.getTeacherLoad().getGroup() != null && first.groupId().equals(s.getTeacherLoad().getGroup().getId())).count();
+                changes.add(new GroupChange(first.groupName(), before, before + additions.size(),
+                        additions.stream().map(PlannedLessonDto::teacherName).distinct().sorted().toList()));
+            }
+        }
+        changes.sort(java.util.Comparator.comparing(GroupChange::group));
+        return new DraftComparison(AcademicYearUtil.semesterStart(semester, session.getAcademicYear()), changes,
+                session.getBaseFingerprint() != null && session.getBaseFingerprint() != inputFingerprint(session, existing), draftVersion(session));
     }
 
     public void forget(String sessionId) {
@@ -126,20 +166,29 @@ public class ScheduleGeneratorService {
                             MissingResourceRequest.Actions.KEEP_AS_IS, "Запустить заново"))
                     .build());
         }
-        try {
-            for (ResolutionDecision decision : decisions == null ? List.<ResolutionDecision>of() : decisions) {
-                applyDecision(session, decision);
+        synchronized (session) {
+            if (session.isPersisted()) return session.getLastResult();
+            try {
+                for (ResolutionDecision decision : decisions == null ? List.<ResolutionDecision>of() : decisions) {
+                    applyDecision(session, decision);
+                }
+            } catch (Exception e) {
+                log.error("Не удалось применить решение администратора", e);
+                return GenerationResultDTO.failed(session.getId(), MissingResourceRequest.technical(
+                        "Решение не применилось: " + describe(e) + ". Остальные ответы сохранены, попробуйте ещё раз."));
             }
-        } catch (Exception e) {
-            log.error("Не удалось применить решение администратора", e);
-            return GenerationResultDTO.failed(session.getId(), MissingResourceRequest.technical(
-                    "Решение не применилось: " + describe(e) + ". Остальные ответы сохранены, попробуйте ещё раз."));
+            return run(session, adminName);
         }
-        return run(session, adminName);
     }
 
     @Transactional
     public GenerationResultDTO commit(String sessionId, String adminName) {
+        return commit(sessionId, adminName, null);
+    }
+
+    @Transactional
+    public GenerationResultDTO commit(String sessionId, String adminName, String version) {
+        writeLock.holdUntilCommit();
         GenerationSessionStore.Session session = sessionStore.find(sessionId).orElse(null);
         if (session == null) {
             return GenerationResultDTO.failed(sessionId, MissingResourceRequest.technical(
@@ -147,7 +196,11 @@ public class ScheduleGeneratorService {
         }
         // двойное нажатие сохранить не должно записать пары дважды
         synchronized (session) {
-            return commitLocked(session, adminName);
+            if (!session.isPersisted() && version != null && !version.equals(draftVersion(session))) {
+                return rebuiltBecauseChanged(session, adminName);
+            }
+            var result = commitLocked(session, adminName);
+            return result;
         }
     }
 
@@ -165,7 +218,7 @@ public class ScheduleGeneratorService {
                 return run(session, adminName);
             }
             if (session.getBaseFingerprint() != null && session.getBaseFingerprint()
-                    != fingerprint(existingFor(session, session.getAcademicYear(), resolveSemester(session)))) {
+                    != inputFingerprint(session, existingFor(session, session.getAcademicYear(), resolveSemester(session)))) {
                 return rebuiltBecauseChanged(session, adminName);
             }
             Map<Long, TeacherLoad> loadsById = loadsByIds(draft.stream().map(SolverResult.PlacedPair::loadId).toList());
@@ -197,9 +250,6 @@ public class ScheduleGeneratorService {
             recalculateMonthlyRecords(created, session.getAcademicYear());
             notifyTeachers(created, adminName);
             saveUnresolvedFromGeneration(session);
-            session.setPersisted(true);
-            session.getDraft().clear();
-
             session.getLastMetrics().put("academicYear", session.getAcademicYear());
             session.getLastMetrics().put("semester", resolveSemester(session));
             session.getLastMetrics().put("savedPairs", created.size());
@@ -207,9 +257,22 @@ public class ScheduleGeneratorService {
             GenerationResultDTO.Status status = missingPairs > 0
                     ? GenerationResultDTO.Status.PARTIAL
                     : GenerationResultDTO.Status.OK;
-            return new GenerationResultDTO(session.getId(), status, true, toDtos(created),
+            var saved = new GenerationResultDTO(session.getId(), status, true, toDtos(created),
                     session.getLastIssues(), session.getLastWarnings(), session.getLastMetrics());
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            synchronized (session) {
+                                session.setPersisted(true);
+                                session.getDraft().clear();
+                                session.setLastResult(saved);
+                            }
+                        }
+                    });
+            return saved;
         } catch (Exception e) {
+            org.springframework.transaction.interceptor.TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
             log.error("Не удалось сохранить сгенерированное расписание", e);
             return GenerationResultDTO.failed(session.getId(), MissingResourceRequest.technical(
                     "Расписание не сохранено: " + describe(e) + ". Черновик остался в силе, изменения не применены."));
@@ -282,11 +345,8 @@ public class ScheduleGeneratorService {
         unresolvedRescheduleRepository.saveAll(rows);
     }
 
-    @Transactional
-    public ScheduleGenerationResultDto generate(Integer academicYear, boolean persist, String adminName) {
-        GenerationRequestDTO request = GenerationRequestDTO.forYear(academicYear, persist);
-        GenerationResultDTO result = generateInteractive(request, adminName);
-
+    public ScheduleGenerationResultDto legacyResult(GenerationResultDTO result) {
+        var review = !result.persisted() && !result.successSchedule().isEmpty() ? comparison(result.sessionId()) : null;
         List<String> conflicts = new ArrayList<>();
         List<String> capacityWarnings = new ArrayList<>(result.warnings());
         for (MissingResourceRequest issue : result.missingData()) {
@@ -303,6 +363,10 @@ public class ScheduleGeneratorService {
                 .totalLoadsConsidered(result.metrics().getOrDefault("loadsConsidered", 0))
                 .placedLessons(result.successSchedule().size())
                 .unresolvedLoads(result.metrics().getOrDefault("unresolvedLoads", 0))
+                .sessionId(result.sessionId()).persisted(result.persisted()).version(review == null ? null : review.version())
+                .lessons(result.successSchedule())
+                .comparison(review == null ? List.of() : review.groups().stream()
+                        .map(g -> g.group() + " · еженедельных пар " + g.before() + " → " + g.after() + " · " + String.join(", ", g.teachers())).toList())
                 .createdSchedules(List.of())
                 .capacityWarnings(capacityWarnings)
                 .conflicts(conflicts)
@@ -355,7 +419,7 @@ public class ScheduleGeneratorService {
 
             int semester = resolveSemester(session);
             List<Schedule> existing = existingFor(session, year, semester);
-            session.setBaseFingerprint(fingerprint(existing));
+            session.setBaseFingerprint(inputFingerprint(session, existing));
             Set<Long> loadsWithSchedule = new HashSet<>();
             existing.forEach(s -> {
                 if (s.getTeacherLoad() != null && s.getTeacherLoad().getId() != null
@@ -720,11 +784,33 @@ public class ScheduleGeneratorService {
     static long fingerprint(List<Schedule> schedules) {
         long acc = schedules.size();
         for (Schedule s : schedules) {
-            acc += 1_000_003L * java.util.Objects.hash(s.getId(), s.getDayOfWeek(), s.getStartTime(),
+            acc += 1_000_003L * java.util.Objects.hash(s.getId(), s.getDayOfWeek(), s.getStartTime(), s.getEndTime(),
                     s.getClassroom(), s.getAcademicWeek(), s.getActiveFromWeek(), s.getActiveUntilWeek(),
-                    s.getSemester(), s.getTeacherLoad() == null ? null : s.getTeacherLoad().getId());
+                    s.getSemester(), s.getTeacherLoad() == null ? null : s.getTeacherLoad().getId(),
+                    s.getTeacherLoad() == null ? null : idOf(s.getTeacherLoad().getTeacher()),
+                    s.getTeacherLoad() == null || s.getTeacherLoad().getGroup() == null ? null : s.getTeacherLoad().getGroup().getId());
         }
         return acc;
+    }
+
+    private long inputFingerprint(GenerationSessionStore.Session session, List<Schedule> schedules) {
+        long value = fingerprint(schedules);
+        Long tariff = session.getRequest() == null ? null : session.getRequest().tarificationId();
+        var loads = tariff == null ? loadRepository.findByAcademicYear(session.getAcademicYear()) : loadRepository.findByTarificationId(tariff);
+        for (var load : loads) {
+            var group = load.getGroup();
+            value += 31L * java.util.Objects.hash(load.getId(), idOf(load.getTeacher()), load.getHoursPerWeek(),
+                    load.getFirstSemesterHours(), load.getSecondSemesterHours(), load.getCandidateTeacherNames(),
+                    group.getId(), group.getName(), group.getStudentCount(), load.getDiscipline().getId(), load.getDiscipline().getName());
+        }
+        for (var room : classroomRepository.findAll()) {
+            value += 37L * java.util.Objects.hash(room.getId(), room.getName(), room.getCapacity(), Set.copyOf(room.getAllowedDisciplines()));
+        }
+        for (var teacher : teacherRepository.findAll()) {
+            value += 41L * java.util.Objects.hash(teacher.getId(), teacher.getFullName(), teacher.getMaxPairsPerDay(), teacher.getMaxDaysPerWeek(),
+                    teacher.getDaysOff(), teacher.getOptionalDays(), teacher.getForbiddenPairs(), teacher.getUndesiredPairs());
+        }
+        return value;
     }
 
     private static boolean isRebuiltSlot(Schedule s, Set<Long> rebuildGroups) {
@@ -1156,7 +1242,7 @@ public class ScheduleGeneratorService {
 
     private List<Integer> occupiedPairIndexes(Schedule schedule) {
         int exact = GenerationGrid.pairIndex(schedule.getStartTime());
-        if (exact >= 0) {
+        if (exact >= 0 && GenerationGrid.end(exact).equals(schedule.getEndTime())) {
             return List.of(exact);
         }
         LocalTime start = schedule.getStartTime();
@@ -1346,7 +1432,7 @@ public class ScheduleGeneratorService {
         return e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage());
     }
 
-    private Long idOf(Teacher teacher) {
+    private static Long idOf(Teacher teacher) {
         return teacher == null ? null : teacher.getId();
     }
 

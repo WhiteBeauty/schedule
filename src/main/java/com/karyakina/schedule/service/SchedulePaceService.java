@@ -43,7 +43,7 @@ public class SchedulePaceService {
 
     private static final int MIN_PAIR_DEVIATION = 1;
 
-    @Scheduled(cron = "0 30 6 * * MON-FRI")
+    @Scheduled(cron = "${app.pace-cron:0 30 6 * * MON-FRI}")
     public void scheduledPaceCheck() {
         if (!settingsService.isPaceRecalculationEnabled()) {
             return;

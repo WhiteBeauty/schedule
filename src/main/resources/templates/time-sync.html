@@ -231,11 +231,14 @@ function saveCorrection() {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({readHours: newRead})
-    }).then(response => {
-        if (!response.ok) throw Error();
+    }).then(async response => {
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw Error(error.error || 'Не удалось сохранить часы');
+        }
         closeCorrection();
         loadData();
-    }).catch(() => showToast('Не удалось сохранить часы', 'danger'));
+    }).catch(error => showToast(error.message, 'danger'));
 }
 </script>
 </main>

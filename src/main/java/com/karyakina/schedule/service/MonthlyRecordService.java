@@ -33,6 +33,7 @@ public class MonthlyRecordService {
     private final TeacherLoadRepository loadRepository;
     private final ScheduleRepository scheduleRepository;
     private final LessonInstanceRepository instanceRepository;
+    private final HourAccountingService accounting;
 
     public List<MonthlyRecord> findByLoad(Long loadId) {
         return repository.findByTeacherLoadId(loadId);
@@ -81,6 +82,9 @@ public class MonthlyRecordService {
         if (adjustedHours != null && adjustedHours >= 0) {
             int delta = adjustedHours - rec.getConductedHoursOrZero();
             TeacherLoad load = rec.getTeacherLoad();
+            int month = rec.getMonth();
+            int semester = month >= 9 ? 1 : month <= 6 ? 2 : 0;
+            accounting.requireAdditionalCredit(load, semester, delta);
             load.setReadHours(Math.max(0, nz(load.getReadHours()) + delta));
             loadRepository.save(load);
             rec.setConductedHours(adjustedHours);

@@ -48,11 +48,12 @@ public class ScheduleExportService {
         }
     }
 
-    public byte[] exportMonth(int academicYear, int month, String orgName, String directorName) throws IOException {
+    public byte[] exportMonth(int academicYear, int month, String orgName, String directorName,
+                              boolean includeTeachers, Long teacherId, Long groupId) throws IOException {
         var period = AcademicYearUtil.monthOf(academicYear, month);
         LocalDate monthStart = period.atDay(1);
         LocalDate monthEnd = period.atEndOfMonth();
-        var schedule = calendar.getRange(monthStart, monthEnd, academicYear, null, null, false);
+        var schedule = calendar.getRange(monthStart, monthEnd, academicYear, teacherId, groupId, false);
 
         var lessonsByDate = schedule.lessons().stream().collect(Collectors.groupingBy(MonthLessonDto::date));
         Map<LocalDate, List<MonthEventDto>> eventsByDate = new HashMap<>();
@@ -87,7 +88,7 @@ public class ScheduleExportService {
                     if (days.size() > 1) name += "–" + SHORT_DATE.format(days.getLast());
                     if (first != 0) name += " (" + (first / GROUPS_PER_SHEET + 1) + ")";
                     Sheet sheet = workbook.createSheet(name);
-                    buildWeek(sheet, styles, days, sheetGroups, lessonsByDate, eventsByDate, orgName, directorName);
+                    buildWeek(sheet, styles, days, sheetGroups, lessonsByDate, eventsByDate, orgName, directorName, includeTeachers);
                 }
             }
 
@@ -105,7 +106,7 @@ public class ScheduleExportService {
 
     private void buildWeek(Sheet sheet, Styles styles, List<LocalDate> days, List<StudyGroup> groups,
                            Map<LocalDate, List<MonthLessonDto>> lessons, Map<LocalDate, List<MonthEventDto>> events,
-                           String orgName, String directorName) {
+                           String orgName, String directorName, boolean includeTeachers) {
         int lastCol = 1 + groups.size() * 2;
         sheet.setColumnWidth(0, 4 * 256);
         sheet.setColumnWidth(1, 13 * 256);
@@ -151,7 +152,8 @@ public class ScheduleExportService {
                 textCell(blocks, 1, "Блок", styles.centered);
                 for (int g = 0; g < groups.size(); g++) {
                     int col = 2 + g * 2;
-                    String text = dayEvents.getOrDefault(groups.get(g).getId(), List.of()).stream().map(ScheduleExportService::eventName)
+                    String text = dayEvents.getOrDefault(groups.get(g).getId(), List.of()).stream()
+                            .map(event -> includeTeachers ? withTeacher(eventName(event), event.teacherName()) : eventName(event))
                             .collect(Collectors.joining("\n"));
                     textCell(blocks, col, text, styles.body);
                     textCell(blocks, col + 1, "", styles.centered);
@@ -181,7 +183,9 @@ public class ScheduleExportService {
                 for (int g = 0; g < groups.size(); g++) {
                     var groupLessons = byGroup.getOrDefault(groups.get(g).getId(), List.of());
                     int col = 2 + g * 2;
-                    String subjects = groupLessons.stream().map(MonthLessonDto::disciplineName).collect(Collectors.joining("\n"));
+                    String subjects = groupLessons.stream()
+                            .map(lesson -> includeTeachers ? withTeacher(lesson.disciplineName(), lesson.actualTeacherName()) : lesson.disciplineName())
+                            .collect(Collectors.joining("\n"));
                     String rooms = groupLessons.stream().map(l -> room(l.classroom())).collect(Collectors.joining("\n"));
                     textCell(row, col, subjects, styles.body);
                     textCell(row, col + 1, rooms, styles.centered);
@@ -224,6 +228,10 @@ public class ScheduleExportService {
 
     private static String room(String name) {
         return name == null ? "" : name.strip().replaceFirst("(?iu)^(?:ауд(?:итория)?|каб(?:инет)?)\\.?\\s+(?:№\\s*)?(?=\\d)", "");
+    }
+
+    private static String withTeacher(String subject, String teacherName) {
+        return teacherName == null || teacherName.isBlank() ? subject : subject + "\n" + teacherName;
     }
 
     private static String eventName(MonthEventDto event) {

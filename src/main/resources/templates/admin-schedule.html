@@ -126,6 +126,10 @@
                     ФИО директора (необязательно)
                     <input type="text" id="exportDirectorName" placeholder="Фамилия И.О." style="width:100%; margin-top:0.25rem;">
                 </label>
+                <label style="display:flex; align-items:center; gap:0.5rem;">
+                    <input type="checkbox" id="exportIncludeTeachers">
+                    Включить имена преподавателей
+                </label>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-ghost" type="button" onclick="closeExportMonthModal()">Отмена</button>
@@ -943,7 +947,8 @@ document.getElementById('exportMonthConfirmBtn').addEventListener('click', () =>
         showToast('Укажите год и месяц', 'danger');
         return;
     }
-    const params = new URLSearchParams({ year, month });
+    const includeTeachers = document.getElementById('exportIncludeTeachers').checked;
+    const params = new URLSearchParams({ year, month, includeTeachers });
     if (orgName) params.set('orgName', orgName);
     if (directorName) params.set('directorName', directorName);
     window.location.href = '/api/schedule/export/month?' + params.toString();

@@ -100,6 +100,10 @@ public final class GenerationGrid {
         return -1;
     }
 
+    public static LocalTime endForHours(int pairIdx, int hours) {
+        return hours == 1 ? start(pairIdx).plusMinutes(45) : end(pairIdx);
+    }
+
     public static int pairIndex(LocalTime startTime) {
         if (startTime == null) {
             return -1;

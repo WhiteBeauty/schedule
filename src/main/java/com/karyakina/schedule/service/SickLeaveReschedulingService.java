@@ -338,7 +338,7 @@ public class SickLeaveReschedulingService {
                     + " (группа " + load.getGroup().getName() + ") перенесена на " + date + ", "
                     + (slot.pairIdx() + 1) + "-я пара — у группы в этот день будет окно, без окна места не нашлось.";
         }
-        LocalTime end = GenerationGrid.end(slot.pairIdx());
+        LocalTime end = GenerationGrid.endForHours(slot.pairIdx(), instance.getDurationHours());
         String room = slot.room();
 
         Schedule makeup = scheduleRepository.save(Schedule.builder()

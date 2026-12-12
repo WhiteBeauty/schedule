@@ -101,6 +101,58 @@ public class HourAccountingService {
         return inSemester;
     }
 
+    public static int plannedInSemester(TeacherLoad load, int semester) {
+        return switch (semester) {
+            case 1 -> nz(load.getFirstSemesterHours());
+            case 2 -> nz(load.getSecondSemesterHours());
+            default -> 0;
+        };
+    }
+
+    record CreditBalance(int creditedInSemester, int coveredInSemester, int remainingInYear) {
+        int remaining(int semesterPlan) {
+            return Math.max(0, Math.min(semesterPlan - creditedInSemester - coveredInSemester, remainingInYear));
+        }
+
+        int effectivePlan(int semesterPlan) {
+            return (int) Math.min(semesterPlan, (long) creditedInSemester + coveredInSemester + remainingInYear);
+        }
+    }
+
+    CreditBalance creditBalance(TeacherLoad load, int semester, LocalDate today, List<MonthlyRecord> records) {
+        long ledger = records.stream()
+                .filter(record -> record.getYear() == null || record.getYear().equals(load.getAcademicYear()))
+                .mapToLong(MonthlyRecord::getConductedHoursOrZero).sum();
+        long used = Math.max(nz(load.getReadHours()), ledger);
+        int coveredInSemester = 0;
+        for (var coverage : lessonInstanceRepository.findHoursCoveredOutsideLoad(load.getId(), load.getAcademicYear())) {
+            int hours = nz(coverage.getHours());
+            used += hours;
+            if (AcademicYearUtil.semesterOfDate(coverage.getLessonDate()) == semester) coveredInSemester += hours;
+        }
+        int remaining = (int) Math.max(0, nz(load.getPlannedHours()) - used);
+        return new CreditBalance(conductedInSemester(load, semester, today, records), coveredInSemester, remaining);
+    }
+
+    int remainingForCredit(TeacherLoad load, int semester) {
+        if (Boolean.TRUE.equals(load.getOverload())) return Integer.MAX_VALUE;
+        if (semester < 1 || semester > 2) return 0;
+        var records = monthlyRecordRepository.findByTeacherLoadId(load.getId());
+        return creditBalance(load, semester, LocalDate.now(clock), records).remaining(plannedInSemester(load, semester));
+    }
+
+    void requireAdditionalCredit(TeacherLoad load, int semester, int hours) {
+        if (hours <= 0) return;
+        int available = remainingForCredit(load, semester);
+        if (hours > available) throw new PlanLimitException(available);
+    }
+
+    public static final class PlanLimitException extends IllegalArgumentException {
+        PlanLimitException(int available) {
+            super("По учебному плану можно зачесть ещё " + available + " ч.");
+        }
+    }
+
     @Transactional(readOnly = true)
     public List<PeriodHoursSummary> getWeeklySummary(Integer academicYear, Long teacherId) {
         LocalDateTime now = LocalDateTime.now(clock);

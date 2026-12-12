@@ -29,6 +29,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
 import javax.sql.DataSource;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
@@ -40,6 +41,7 @@ import java.util.concurrent.locks.LockSupport;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -324,6 +326,156 @@ class ScheduleWorkflowTest {
     }
 
     @Test
+    void automaticCreditStopsAtSemesterPlanAndGivesTheReleasedTimeToTheQueue() {
+        when(clock.instant()).thenReturn(MONDAY.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 160, 20);
+        teacherLoads.updateReadHours(load.getId(), 158, "test");
+        var lastAllowed = pair(load, MONDAY, 0, "1");
+        var extraToday = pair(load, MONDAY, 1, "1");
+        var extraNextWeek = pair(load, MONDAY.plusWeeks(1), 0, "1");
+
+        var waiting = newLoad(newTeacher("Ожидающий"), group, subject);
+        plan(waiting, 2, 0);
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1)
+                .teacherLoadId(waiting.getId()).hours(2).reason("Автосоставление").build());
+
+        timetable.autoDeductHours(YEAR);
+        timetable.autoDeductHours(YEAR);
+
+        var updated = loads.findById(load.getId()).orElseThrow();
+        assertThat(updated.getReadHours()).isEqualTo(160);
+        assertThat(accounting.conductedInSemester(updated, 1, MONDAY)).isEqualTo(160);
+        assertThat(accounting.conductedInSemester(updated, 2, MONDAY)).isZero();
+        assertThat(instances.findByScheduleIdAndLessonDate(lastAllowed.getId(), MONDAY).orElseThrow().getStatus())
+                .isEqualTo(LessonInstance.Status.CONFIRMED);
+        assertThat(instances.findByScheduleIdAndLessonDate(extraToday.getId(), MONDAY).orElseThrow().getNote())
+                .contains("Часы по учебному плану уже зачтены");
+        assertThat(calendar.getRange(MONDAY, MONDAY.plusWeeks(1), YEAR, null, group.getId(), true).lessons())
+                .noneMatch(lesson -> Set.of(extraToday.getId(), extraNextWeek.getId()).contains(lesson.scheduleId()))
+                .anySatisfy(lesson -> assertThat(lesson.actualTeacherId()).isEqualTo(waiting.getTeacher().getId()));
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+    }
+
+    @Test
+    void monthlyAndYearlyManualCorrectionsRejectAnIncreaseOverThePlan() throws Exception {
+        when(clock.instant()).thenReturn(MONDAY.atTime(10, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 2, 2);
+        teacherLoads.updateReadHours(load.getId(), 2, "test");
+        var october = months.findByTeacherLoadId(load.getId()).stream()
+                .filter(row -> row.getMonth() == 10).findFirst().orElseThrow();
+        var admin = session(users.findByEmail(BOOTSTRAP).orElseThrow());
+
+        mvc.perform(post("/api/loads/{id}/read-hours", load.getId()).session(admin)
+                        .contentType("application/json").content("{\"readHours\":3}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("По учебному плану можно зачесть ещё 0 ч."));
+        mvc.perform(post("/api/monthly/{id}/adjust", october.getId()).session(admin)
+                        .contentType("application/json").content("{\"adjustedHours\":3}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("По учебному плану можно зачесть ещё 0 ч."));
+
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
+        assertThat(months.findById(october.getId()).orElseThrow().getConductedHoursOrZero()).isEqualTo(2);
+    }
+
+    @Test
+    void recalculateUsesAShortLessonWhenOnlyOneAcademicHourFits() {
+        when(clock.instant()).thenReturn(MONDAY.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        LocalDate tuesday = MONDAY.plusDays(1);
+        plan(load, 3, 0);
+        pair(load, MONDAY, 0, "1");
+        var original = pair(load, tuesday, 0, "1");
+        var waiting = newLoad(newTeacher("Ожидающий"), group, subject);
+        plan(waiting, 1, 0);
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1)
+                .teacherLoadId(waiting.getId()).hours(1).reason("Автосоставление").build());
+
+        var preview = recalculation.recalculate(YEAR, 1, Set.of(load.getId()), true);
+        assertThat(preview.added()).hasSize(2);
+        assertThat(instances.findByScheduleIdAndLessonDate(original.getId(), tuesday)).isEmpty();
+        var result = recalculation.recalculate(YEAR, 1, Set.of(load.getId()), false);
+        assertThat(result.uncoveredLoadIds()).isEmpty();
+
+        assertThat(calendar.getRange(MONDAY, tuesday, YEAR, teacher.getId(), null, true).lessons())
+                .extracting(MonthLessonDto::durationHours).containsExactly(2, 1);
+        assertThat(calendar.getRange(MONDAY, tuesday, YEAR, waiting.getTeacher().getId(), null, true).lessons())
+                .singleElement().satisfies(lesson -> {
+                    assertThat(lesson.durationHours()).isOne();
+                    assertThat(Duration.between(LocalTime.parse(lesson.startTime()), LocalTime.parse(lesson.endTime()))).isEqualTo(Duration.ofMinutes(45));
+                });
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+
+        when(clock.instant()).thenReturn(tuesday.atTime(18, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(3);
+        assertThat(loads.findById(waiting.getId()).orElseThrow().getReadHours()).isOne();
+    }
+
+    @Test
+    void automaticCreditShortensTheNextLessonWhenOneHourRemainsInTheYear() {
+        plan(load, 2, 4);
+        load.setPlannedHours(5);
+        loads.save(load);
+        pair(load, MONDAY, 0, "1");
+        LocalDate march = LocalDate.of(YEAR + 1, 3, 15).with(DayOfWeek.MONDAY);
+        LocalDate nextDay = march.plusDays(1);
+        for (LocalDate day : List.of(march, nextDay)) {
+            timetable.createSchedule(load.getId(), day.getDayOfWeek(), GenerationGrid.start(0), GenerationGrid.end(0),
+                    "1", AcademicYearUtil.academicWeek(day, YEAR), YEAR, 2);
+        }
+
+        when(clock.instant()).thenReturn(MONDAY.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
+
+        when(clock.instant()).thenReturn(march.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(4);
+        assertThat(calendar.getRange(nextDay, nextDay, YEAR, teacher.getId(), null, true).lessons())
+                .extracting(MonthLessonDto::durationHours).containsExactly(1);
+
+        when(clock.instant()).thenReturn(nextDay.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(5);
+    }
+
+    @Test
+    void finalCreditReleasesAnUpcomingReplacementAlongWithTheRegularSchedule() {
+        plan(load, 2, 0);
+        pair(load, MONDAY, 0, "1");
+        LocalDate nextWeek = MONDAY.plusWeeks(1);
+        var future = pair(load, nextWeek, 0, "1");
+        journal.generateInstancesForDate(nextWeek, YEAR);
+        var pending = instances.findByScheduleIdAndLessonDate(future.getId(), nextWeek).orElseThrow();
+        Teacher substitute = newTeacher("Замещающий");
+        journal.replaceInstance(pending.getId(), substitute, "Замена", "test");
+
+        when(clock.instant()).thenReturn(MONDAY.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
+        assertThat(calendar.getRange(nextWeek, nextWeek, YEAR, substitute.getId(), null, true).lessons()).isEmpty();
+        assertThat(notices.findForTeacher(substitute.getId())).anySatisfy(n -> assertThat(n.getMessage())
+                .contains("Все часы по этой нагрузке за семестр уже зачтены"));
+    }
+
+    @Test
+    void aDeliveredSubstitutionUsesTheCoursesPlanOnce() {
+        plan(load, 2, 0);
+        var original = pair(load, MONDAY, 0, "1");
+        var surplus = pair(load, MONDAY, 1, "1");
+        journal.generateInstancesForDate(MONDAY, YEAR);
+        var instance = instances.findByScheduleIdAndLessonDate(original.getId(), MONDAY).orElseThrow();
+        var replacement = journal.replaceInstance(instance.getId(), newTeacher("Замещающий"), "Замена", "test");
+
+        when(clock.instant()).thenReturn(MONDAY.atTime(12, 0).toInstant(ZoneOffset.UTC));
+        timetable.autoDeductHours(YEAR);
+        assertThat(loads.findById(replacement.getTeacherLoad().getId()).orElseThrow().getReadHours()).isEqualTo(2);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isZero();
+        assertThat(instances.findByScheduleIdAndLessonDate(surplus.getId(), MONDAY).orElseThrow().getStatus())
+                .isEqualTo(LessonInstance.Status.CANCELLED);
+        assertThat(calendar.getRange(MONDAY, MONDAY, YEAR, null, group.getId(), true).lessons())
+                .singleElement().satisfies(lesson -> assertThat(lesson.actualTeacherName()).isEqualTo("Замещающий"));
+    }
+
+    @Test
     void partialCreditCanPlaceAWaitingTransferAndUndoingItsEventRestoresTheOriginalLesson() {
         LocalDate last = AcademicYearUtil.semesterEnd(1, YEAR);
         while (!AcademicYearUtil.isWorkDay(last) || AcademicYearUtil.isVacation(last)) last = last.minusDays(1);
@@ -574,7 +726,7 @@ class ScheduleWorkflowTest {
                 }
             }
         }
-        try (var workbook = new XSSFWorkbook(new java.io.ByteArrayInputStream(export.exportMonth(YEAR, 5, "Колледж", "Директор")))) {
+        try (var workbook = new XSSFWorkbook(new java.io.ByteArrayInputStream(export.exportMonth(YEAR, 5, "Колледж", "Директор", false, null, null)))) {
             assertThat(workbook.getNumberOfSheets()).isEqualTo(2);
             List<String> values = new ArrayList<>();
             for (var sheet : workbook) {
@@ -600,6 +752,68 @@ class ScheduleWorkflowTest {
     }
 
     @Test
+    void monthlyDownloadUsesCalendarMonthFiltersAndOptionalTeacherNames() throws Exception {
+        LocalDate may = LocalDate.of(YEAR + 1, 5, 18).with(DayOfWeek.MONDAY);
+        LocalDate april = may.minusWeeks(4);
+        plan(load, 0, 8);
+        var aprilSubject = subjects.save(Discipline.builder().name("Апрельская дисциплина").build());
+        var aprilLoad = newLoad(teacher, group, aprilSubject);
+        plan(aprilLoad, 0, 2);
+        timetable.createSchedule(aprilLoad.getId(), april.getDayOfWeek(), GenerationGrid.start(0), GenerationGrid.end(0),
+                "1", AcademicYearUtil.academicWeek(april, YEAR), YEAR, 2);
+        timetable.createSchedule(load.getId(), may.getDayOfWeek(), GenerationGrid.start(0), GenerationGrid.end(0),
+                "1", AcademicYearUtil.academicWeek(may, YEAR), YEAR, 2);
+
+        var otherTeacher = newTeacher("Преподаватель другой группы");
+        var otherGroup = groups.save(StudyGroup.builder().name("Другая группа").build());
+        var otherSubject = subjects.save(Discipline.builder().name("История").build());
+        var otherLoad = newLoad(otherTeacher, otherGroup, otherSubject);
+        plan(otherLoad, 0, 2);
+        timetable.createSchedule(otherLoad.getId(), may.getDayOfWeek(), GenerationGrid.start(0), GenerationGrid.end(0),
+                "2", AcademicYearUtil.academicWeek(may, YEAR), YEAR, 2);
+        events.save(SpecialEvent.builder().academicYear(YEAR).group(group).type(SpecialEvent.Type.STUDY_PRACTICE)
+                .teacherLoad(load).discipline(subject).startDate(may.plusDays(1)).endDate(may.plusDays(1)).build());
+
+        var admin = session(users.findByEmail(BOOTSTRAP).orElseThrow());
+        var staff = session(account("download@example.test", User.Role.TEACHER, teacher));
+        var mayExport = "/api/schedule/export/month?year=" + YEAR + "&month=5";
+        mvc.perform(get("/schedule/month").session(staff)).andExpect(status().isOk())
+                .andExpect(result -> assertThat(result.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                        .contains("Скачать месяц в Excel", "monthIncludeTeachers"));
+
+        byte[] unnamed = mvc.perform(get(mayExport).session(admin)).andExpect(status().isOk())
+                .andExpect(header().string("Content-Disposition", "attachment;filename=raspisanie_" + (YEAR + 1) + "-05.xlsx"))
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(scheduleStrings(unnamed)).contains("Математика", "История", "Учебная практика — Математика")
+                .noneMatch(cell -> cell.contains(teacher.getFullName()) || cell.contains(otherTeacher.getFullName())
+                        || cell.contains(aprilSubject.getName()));
+
+        byte[] named = mvc.perform(get(mayExport + "&includeTeachers=true&groupId=" + group.getId()).session(admin))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        assertThat(scheduleStrings(named)).contains("Математика\nИванов", "Учебная практика — Математика\nИванов")
+                .noneMatch(cell -> cell.contains("История") || cell.contains(aprilSubject.getName()));
+
+        byte[] personal = mvc.perform(get(mayExport + "&includeTeachers=true&teacherId=" + otherTeacher.getId()).session(staff))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        assertThat(scheduleStrings(personal)).contains("Математика\nИванов")
+                .noneMatch(cell -> cell.contains(otherTeacher.getFullName()) || cell.contains("История"));
+    }
+
+    private List<String> scheduleStrings(byte[] export) throws Exception {
+        try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(export))) {
+            var values = new ArrayList<String>();
+            for (var sheet : workbook) {
+                for (var row : sheet) {
+                    for (var cell : row) {
+                        if (cell.getCellType() == CellType.STRING) values.add(cell.getStringCellValue());
+                    }
+                }
+            }
+            return values;
+        }
+    }
+
+    @Test
     void studentTicketCanChangeOneRoomAndWidgetUsesActualClockBoundaries() throws Exception {
         var row = pair(load, MONDAY, 0, "1");
         var upcoming = desk.upcoming(teacher, MONDAY.atTime(7,55));
@@ -614,7 +828,7 @@ class ScheduleWorkflowTest {
         assertThat(tickets.findById(id).orElseThrow().getClosedAt()).isNotNull();
         assertThat(desk.upcoming(teacher, MONDAY.atTime(8,5)).lesson().classroom()).isEqualTo("2");
         assertThat(desk.upcoming(teacher, MONDAY.atTime(9,35)).phase()).isEqualTo("EMPTY");
-        try (var workbook = new XSSFWorkbook(new java.io.ByteArrayInputStream(export.exportMonth(YEAR, 10, "Колледж", "")))) {
+        try (var workbook = new XSSFWorkbook(new java.io.ByteArrayInputStream(export.exportMonth(YEAR, 10, "Колледж", "", false, null, null)))) {
             List<String> printedRooms = new ArrayList<>();
             for (var sheet : workbook) {
                 for (var r : sheet) {

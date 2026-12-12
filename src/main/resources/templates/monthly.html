@@ -470,11 +470,14 @@ function saveAdjust() {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({adjustedHours: hours, note: note})
-    }).then(r => {
-        if (!r.ok) { showToast('Не удалось сохранить', 'danger'); return; }
+    }).then(async r => {
+        if (!r.ok) {
+            const error = await r.json().catch(() => ({}));
+            throw Error(error.error || 'Не удалось сохранить часы');
+        }
         closeAdjust();
         loadData();
-    });
+    }).catch(error => showToast(error.message, 'danger'));
 }
 
 function exportCsv() {

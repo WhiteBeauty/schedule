@@ -2,6 +2,7 @@ package com.karyakina.schedule.service;
 
 import com.karyakina.schedule.domain.*;
 import com.karyakina.schedule.repository.*;
+import com.karyakina.schedule.util.AcademicYearUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -28,6 +29,8 @@ public class LessonInstanceService {
     private static final String HOURS_COMPLETED_REASON = "Все часы по этой нагрузке за семестр уже зачтены";
 
     private final java.time.Clock clock;
+    private final HourAccountingService accounting;
+    private final NotificationService notifications;
     private final LessonInstanceRepository instanceRepository;
     private final ScheduleRepository scheduleRepository;
     private final TeacherLoadRepository loadRepository;
@@ -113,25 +116,34 @@ public class LessonInstanceService {
         LessonInstance instance = instanceRepository.findById(instanceId)
                 .orElseThrow(() -> new RuntimeException("Занятие не найдено: " + instanceId));
 
-        if (isCredited(instance)) {
-            return instance;
-        }
-        if (instance.getStatus() == LessonInstance.Status.REPLACED) {
-            addHours(instance.getTeacherLoad(), instance.getDurationHours(), instance.getLessonDate(),
-                    "Замена от " + instance.getLessonDate(), changedBy);
-            instance.setConfirmedAt(LocalDateTime.now());
-            return instanceRepository.save(instance);
-        }
-        if (instance.getStatus() != LessonInstance.Status.PLANNED) {
-            return instance;
-        }
+        if (isCredited(instance)) return instance;
+        boolean replacement = instance.getStatus() == LessonInstance.Status.REPLACED;
+        if (!replacement && instance.getStatus() != LessonInstance.Status.PLANNED) return instance;
 
-        addHours(instance.getTeacherLoad(), instance.getDurationHours(), instance.getLessonDate(),
-                "Подтверждена пара от " + instance.getLessonDate(), changedBy);
-
-        instance.setStatus(LessonInstance.Status.CONFIRMED);
-        instance.setConfirmedAt(LocalDateTime.now());
+        LocalDate date = instance.getLessonDate();
+        TeacherLoad course = instance.getSchedule().getTeacherLoad();
+        int remaining = accounting.remainingForCredit(course, AcademicYearUtil.semesterOfDate(date));
+        if (instance.getDurationHours() > remaining) {
+            return cancelBeyondPlan(instance, remaining, changedBy);
+        }
+        addHours(instance.getTeacherLoad(), instance.getDurationHours(), date,
+                (replacement ? "Замена от " : "Подтверждена пара от ") + date, changedBy);
+        if (!replacement) instance.setStatus(LessonInstance.Status.CONFIRMED);
+        instance.setConfirmedAt(LocalDateTime.now(clock));
         return instanceRepository.save(instance);
+    }
+
+    private LessonInstance cancelBeyondPlan(LessonInstance instance, int remaining, String changedBy) {
+        String reason = remaining == 0 ? "Часы по учебному плану уже зачтены"
+                : "Остаток по учебному плану меньше длительности занятия";
+        LessonInstance cancelled = cancelInstance(instance.getId(), reason, changedBy);
+        cancelled.setRemovedByRecalculation(true);
+        var schedule = instance.getSchedule();
+        var load = schedule.getTeacherLoad();
+        notifications.notifyTeacher(instance.getActualTeacher(), Notification.Type.SCHEDULE_CHANGED,
+                "Снята лишняя пара", load.getDiscipline().getName() + " · " + load.getGroup().getName() + " · "
+                        + instance.getLessonDate() + " " + schedule.getStartTime() + ". Причина — " + reason + ".", null, "/schedule", false);
+        return cancelled;
     }
 
     public static boolean isCredited(LessonInstance li) {
@@ -207,12 +219,19 @@ public class LessonInstanceService {
         LessonInstance instance = instanceRepository.findById(instanceId)
                 .orElseThrow(() -> new RuntimeException("Занятие не найдено: " + instanceId));
 
+        TeacherLoad originalLoad = instance.getSchedule().getTeacherLoad();
+        boolean ended = hasEnded(instance, LocalDateTime.now(clock));
+        if (wasRemovedFromSchedule(instance)) {
+            throw new IllegalArgumentException("Занятие уже снято при пересчёте учебного плана");
+        }
         if (isCredited(instance)) {
             subtractHours(instance.getTeacherLoad(), instance.getDurationHours(), instance.getLessonDate(),
                     "Пара передана другому преподавателю (замена)", changedBy);
+        } else {
+            accounting.requireAdditionalCredit(originalLoad, AcademicYearUtil.semesterOfDate(instance.getLessonDate()),
+                    instance.getDurationHours());
         }
 
-        TeacherLoad originalLoad = instance.getSchedule().getTeacherLoad();
         TeacherLoad substituteLoad = findOrCreateSubstituteLoad(substitute, originalLoad);
 
         instance.setTeacherLoad(substituteLoad);
@@ -221,11 +240,11 @@ public class LessonInstanceService {
         instance.setNote(note);
         instance.setConfirmedAt(null);
         // заменяющему часы только когда пара прошла
-        if (hasEnded(instance, LocalDateTime.now())) {
+        if (ended) {
             addHours(substituteLoad, instance.getDurationHours(), instance.getLessonDate(),
                     "Замена вместо " + instance.getOriginalTeacher().getFullName()
                             + " от " + instance.getLessonDate(), changedBy);
-            instance.setConfirmedAt(LocalDateTime.now());
+            instance.setConfirmedAt(LocalDateTime.now(clock));
         }
         return instanceRepository.save(instance);
     }
@@ -313,11 +332,13 @@ public class LessonInstanceService {
     @ScheduleWriteLock.Guarded
     @Transactional
     public void correctReadHours(TeacherLoad load, int newReadHours, String changedBy) {
+        LocalDate today = LocalDate.now(clock);
         int delta = newReadHours - (load.getReadHours() == null ? 0 : load.getReadHours());
         if (delta == 0) return;
+        accounting.requireAdditionalCredit(load, AcademicYearUtil.semesterOfDate(today), delta);
         load.setReadHours(Math.max(0, newReadHours));
         loadRepository.save(load);
-        upsertMonthly(load, LocalDate.now(clock).getMonthValue(), delta, "Ручная корректировка вычитанных часов", changedBy);
+        upsertMonthly(load, today.getMonthValue(), delta, "Ручная корректировка вычитанных часов", changedBy);
     }
 
     private void addHours(TeacherLoad load, int hours, LocalDate date, String note, String changedBy) {

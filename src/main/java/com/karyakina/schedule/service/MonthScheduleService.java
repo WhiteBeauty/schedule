@@ -123,19 +123,20 @@ public class MonthScheduleService {
         List<MonthEventDto> eventDtos = events.stream()
                 .filter(e -> teacherId == null || (e.getTeacherLoad() != null && e.getTeacherLoad().getTeacher() != null
                         && teacherId.equals(e.getTeacherLoad().getTeacher().getId())))
-                .map(e -> new MonthEventDto(
-                        e.getId(),
-                        e.getType().name(),
-                        typeLabel(e.getType()),
-                        e.getGroup().getId(),
-                        e.getGroup().getName(),
-                        e.getDiscipline() != null ? e.getDiscipline().getName() : null,
-                        e.getStartDate(),
-                        e.getEndDate(),
-                        e.getTeacherLoad() == null || e.getTeacherLoad().getTeacher() == null ? null : e.getTeacherLoad().getTeacher().getId()))
+                .map(MonthScheduleService::toEventDto)
                 .toList();
 
         return new MonthScheduleDto(result, eventDtos);
+    }
+
+    private static MonthEventDto toEventDto(SpecialEvent event) {
+        var load = event.getTeacherLoad();
+        var teacher = load == null ? null : load.getTeacher();
+        return new MonthEventDto(event.getId(), event.getType().name(), typeLabel(event.getType()),
+                event.getGroup().getId(), event.getGroup().getName(),
+                event.getDiscipline() == null ? null : event.getDiscipline().getName(),
+                event.getStartDate(), event.getEndDate(),
+                teacher == null ? null : teacher.getId(), teacher == null ? null : teacher.getFullName());
     }
 
     private static boolean eventBlocks(List<SpecialEvent> events, TeacherLoad load, LocalDate date) {

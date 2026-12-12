@@ -27,6 +27,19 @@ public interface LessonInstanceRepository extends JpaRepository<LessonInstance, 
             "teacherLoad.discipline", "originalTeacher", "actualTeacher"})
     List<LessonInstance> findByAcademicYear(Integer academicYear);
 
+    interface CoveredHours {
+        LocalDate getLessonDate();
+        Integer getHours();
+    }
+
+    @Query("""
+            select li.lessonDate as lessonDate, li.durationHours as hours from LessonInstance li
+            where li.schedule.teacherLoad.id = :loadId and li.academicYear = :year
+              and (li.status = 'INDEPENDENT_WORK'
+                or (li.status = 'REPLACED' and li.confirmedAt is not null and li.teacherLoad.id <> :loadId))
+            """)
+    List<CoveredHours> findHoursCoveredOutsideLoad(@Param("loadId") Long loadId, @Param("year") int year);
+
     @Query("SELECT li FROM LessonInstance li WHERE li.originalTeacher.id = :teacherId " +
            "AND li.lessonDate BETWEEN :from AND :to")
     @EntityGraph(attributePaths = {"schedule", "teacherLoad", "teacherLoad.group", "teacherLoad.discipline", "originalTeacher", "actualTeacher"})

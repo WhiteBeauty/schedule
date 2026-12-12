@@ -102,7 +102,7 @@ public class GroupWindowService {
             int week = AcademicYearUtil.academicWeek(date, academicYear);
             cancel(li, "Сдвинута на " + (gap + 1) + "-ю пару, чтобы у группы не было окна", sickLeaveId);
             Schedule row = saveOneOff(load, date, gap, room, week, academicYear, date,
-                    "Закрытие окна у группы. " + reason, sickLeaveId);
+                    "Закрытие окна у группы. " + reason, sickLeaveId, li.getDurationHours());
             cal.release(source.getId(), date);
             cal.occupy(new CalendarSlotFinder.Slot(date, gap, room, week, false), load, occ.teacherId, row.getId());
             lessonInstanceService.generateInstancesForDate(date, academicYear);
@@ -133,12 +133,12 @@ public class GroupWindowService {
     }
 
     private Schedule saveOneOff(TeacherLoad load, LocalDate date, int pairIdx, String room, int week, int academicYear,
-                                LocalDate fromDate, String reason, Long sickLeaveId) {
+                                LocalDate fromDate, String reason, Long sickLeaveId, int hours) {
         return scheduleRepository.save(Schedule.builder()
                 .teacherLoad(load)
                 .dayOfWeek(date.getDayOfWeek())
                 .startTime(GenerationGrid.start(pairIdx))
-                .endTime(GenerationGrid.end(pairIdx))
+                .endTime(GenerationGrid.endForHours(pairIdx, hours))
                 .classroom(room)
                 .academicWeek(week)
                 .academicYear(academicYear)

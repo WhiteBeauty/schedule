@@ -83,6 +83,8 @@
         .cal-lesson-time { font-weight: 600; font-family: 'JetBrains Mono', ui-monospace, monospace; }
         .month-nav { display: flex; align-items: center; gap: 0.75rem; }
         .month-nav h2 { margin: 0; min-width: 12rem; text-align: center; }
+        .month-download { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+        .month-download label { display: flex; align-items: center; gap: 0.4rem; }
         .subst-table th, .subst-table td { text-align: left; padding: 0.5rem 0.75rem; font-size: 0.85rem; }
         .subst-table tr:nth-child(even) { background: var(--bg); }
         .legend-dot {
@@ -116,6 +118,10 @@
             </label>
             <button class="btn btn-sm" onclick="loadMonth()">Применить</button>
         </div>
+        <div class="month-download" th:if="${isAdmin or teacherId != null}">
+            <button type="button" class="btn btn-sm btn-secondary" onclick="downloadMonth()">Скачать месяц в Excel</button>
+            <label><input type="checkbox" id="monthIncludeTeachers"> Включить имена преподавателей</label>
+        </div>
     </div>
 
     <div class="card" style="margin-bottom:1.25rem;">
@@ -147,7 +153,6 @@
     <script th:inline="javascript">
 /*<![CDATA[*/
 const isAdmin = /*[[${isAdmin}]]*/ false;
-const teacherId = /*[[${teacherId}]]*/ null;
 let calendarYear = /*[[${calendarYear}]]*/ 2026;
 let calendarMonth = /*[[${calendarMonth}]]*/ 1;
 /*]]>*/
@@ -200,24 +205,29 @@ function goToday() {
     loadMonth();
 }
 
-function buildUrl() {
-    let url = `/api/schedule/month?year=${calendarYear}&month=${calendarMonth}`;
-    if (!isAdmin && teacherId) {
-        url += `&teacherId=${teacherId}`;
-    } else if (isAdmin) {
-        const t = document.getElementById('filterTeacher') ? document.getElementById('filterTeacher').value : '';
-        const g = document.getElementById('filterGroup') ? document.getElementById('filterGroup').value : '';
-        if (t) url += `&teacherId=${t}`;
-        if (g) url += `&groupId=${g}`;
+function monthParams() {
+    const params = new URLSearchParams({year: calendarYear, month: calendarMonth});
+    if (isAdmin) {
+        const selectedTeacher = document.getElementById('filterTeacher').value;
+        const selectedGroup = document.getElementById('filterGroup').value;
+        if (selectedTeacher) params.set('teacherId', selectedTeacher);
+        if (selectedGroup) params.set('groupId', selectedGroup);
     }
-    return url;
+    return params;
+}
+
+function downloadMonth() {
+    const params = monthParams();
+    params.set('year', calendarMonth >= 7 ? calendarYear : calendarYear - 1);
+    params.set('includeTeachers', document.getElementById('monthIncludeTeachers').checked);
+    window.location.href = '/api/schedule/export/month?' + params;
 }
 
 let monthRequest = 0;
 function loadMonth() {
     const request = ++monthRequest;
     document.getElementById('monthTitle').textContent = MONTH_NAMES[calendarMonth - 1] + ' ' + calendarYear;
-    fetch(buildUrl())
+    fetch('/api/schedule/month?' + monthParams())
         .then(r => { if (!r.ok) throw Error(); return r.json(); })
         .then(data => {
             if (request !== monthRequest) return;

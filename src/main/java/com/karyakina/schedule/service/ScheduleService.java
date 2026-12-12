@@ -29,6 +29,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -61,7 +62,7 @@ public class ScheduleService {
 
     private final ReentrantLock deductLock = new ReentrantLock();
     private final Set<Integer> checkedCompletedYears = new HashSet<>();
-    private final Map<Integer, Map<Integer, Set<Long>>> unprocessedCredits = new HashMap<>();
+    private final Map<Integer, Map<Integer, HourChanges>> unprocessedChanges = new HashMap<>();
 
     public List<Schedule> findByYear(Integer year) {
         return scheduleRepository.findByAcademicYear(year);
@@ -334,7 +335,7 @@ public class ScheduleService {
         int confirmed = 0;
         int cancelled = 0;
         LocalDate retryFrom = null;
-        var credits = unprocessedCredits.computeIfAbsent(academicYear, key -> new HashMap<>());
+        var changesByTerm = unprocessedChanges.computeIfAbsent(academicYear, key -> new HashMap<>());
         for (LocalDate day = from; !day.isAfter(until); day = day.plusDays(1)) {
             if (AcademicYearUtil.isVacation(day) || !AcademicYearUtil.isWorkDay(day)) continue;
             LocalDate date = day;
@@ -342,9 +343,11 @@ public class ScheduleService {
                 DayResult result = writeLock.runExclusive(() -> tx.execute(status -> deductDay(date, academicYear, now)));
                 confirmed += result.confirmed();
                 cancelled += result.cancelled();
-                if (!result.credited().isEmpty()) {
+                if (!result.changes().credited().isEmpty() || !result.changes().capped().isEmpty()) {
                     int term = AcademicYearUtil.semesterOfDate(date);
-                    credits.computeIfAbsent(term, key -> new HashSet<>()).addAll(result.credited());
+                    var changes = changesByTerm.computeIfAbsent(term, key -> new HourChanges());
+                    changes.credited().addAll(result.changes().credited());
+                    changes.capped().addAll(result.changes().capped());
                 }
             } catch (RuntimeException e) {
                 retryFrom = date;
@@ -352,9 +355,10 @@ public class ScheduleService {
                 break;
             }
         }
-        for (var credit : List.copyOf(credits.entrySet())) {
-            recalculation.afterHoursCredited(academicYear, credit.getKey(), credit.getValue());
-            credits.remove(credit.getKey());
+        for (var entry : List.copyOf(changesByTerm.entrySet())) {
+            var changes = entry.getValue();
+            recalculation.afterAccounting(academicYear, entry.getKey(), changes.credited(), changes.capped());
+            changesByTerm.remove(entry.getKey());
         }
         if (academicYear == AcademicYearUtil.academicYearOf(today) && !checkedCompletedYears.contains(academicYear)) {
             recalculation.recheckCompleted(academicYear, AcademicYearUtil.semesterOfDate(today));
@@ -368,49 +372,59 @@ public class ScheduleService {
         }
     }
 
-    private record DayResult(int confirmed, int cancelled, Set<Long> credited) {
+    private record HourChanges(Set<Long> credited, Set<Long> capped) {
+        HourChanges() {
+            this(new HashSet<>(), new HashSet<>());
+        }
+    }
+
+    private record DayResult(int confirmed, int cancelled, HourChanges changes) {
     }
 
     private DayResult deductDay(LocalDate date, Integer academicYear, java.time.LocalDateTime now) {
+        var changes = new HourChanges();
         var slots = scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, date.getDayOfWeek());
-        if (slots.isEmpty()) return new DayResult(0, 0, Set.of());
-        List<LessonInstance> instances = lessonInstanceService.generateInstancesForDate(date, academicYear, slots);
-        if (instances.isEmpty()) return new DayResult(0, 0, Set.of());
+        if (slots.isEmpty()) return new DayResult(0, 0, changes);
+        var ended = lessonInstanceService.generateInstancesForDate(date, academicYear, slots).stream()
+                .filter(li -> li.getSchedule() != null && li.getSchedule().getEndTime() != null)
+                .filter(li -> LessonInstanceService.hasEnded(li, now))
+                .filter(li -> li.getStatus() == LessonInstance.Status.PLANNED
+                        || li.getStatus() == LessonInstance.Status.REPLACED && li.getConfirmedAt() == null)
+                .sorted(Comparator.comparing(li -> li.getSchedule().getStartTime()))
+                .toList();
+        if (ended.isEmpty()) return new DayResult(0, 0, changes);
 
         var events = specialEventRepository.findByAcademicYearAndStartDateLessThanEqualAndEndDateGreaterThanEqual(academicYear, date, date);
-        var credited = new HashSet<Long>();
         int confirmed = 0;
         int cancelled = 0;
+        for (LessonInstance instance : ended) {
+            if (instance.getStatus() == LessonInstance.Status.PLANNED) {
+                SpecialEvent event = eventOn(events, instance, date);
+                if (event != null) {
+                    LessonInstance li = lessonInstanceService.cancelInstance(instance.getId(), event.getNote(), "system:auto-deduct");
+                    li.setCancelledBySpecialEventId(event.getId());
+                    cancelled++;
+                    continue;
+                }
+                if (lessonInstanceService.isTeacherSickOnDate(instance.getOriginalTeacher().getId(), date)) {
+                    lessonInstanceService.cancelInstance(instance.getId(),
+                            "Преподаватель отсутствовал, замену не нашли", "system:auto-deduct");
+                    cancelled++;
+                    continue;
+                }
+            }
 
-        for (LessonInstance instance : instances) {
-            if (instance.getSchedule() == null || instance.getSchedule().getEndTime() == null) continue;
-            if (!LessonInstanceService.hasEnded(instance, now)) continue;
-            if (instance.getStatus() == LessonInstance.Status.REPLACED && instance.getConfirmedAt() == null) {
-                credited.add(lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct").getTeacherLoad().getId());
+            var result = lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct");
+            Long loadId = instance.getSchedule().getTeacherLoad().getId();
+            if (LessonInstanceService.isCredited(result)) {
+                changes.credited().add(loadId);
                 confirmed++;
-                continue;
-            }
-            if (instance.getStatus() != LessonInstance.Status.PLANNED) continue;
-
-            SpecialEvent event = eventOn(events, instance, date);
-            if (event != null) {
-                LessonInstance li = lessonInstanceService.cancelInstance(instance.getId(),
-                        event.getNote(), "system:auto-deduct");
-                li.setCancelledBySpecialEventId(event.getId());
+            } else {
+                changes.capped().add(loadId);
                 cancelled++;
-                continue;
             }
-            Long teacherId = instance.getOriginalTeacher().getId();
-            if (lessonInstanceService.isTeacherSickOnDate(teacherId, date)) {
-                lessonInstanceService.cancelInstance(instance.getId(),
-                        "Преподаватель отсутствовал, замену не нашли", "system:auto-deduct");
-                cancelled++;
-                continue;
-            }
-            credited.add(lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct").getTeacherLoad().getId());
-            confirmed++;
         }
-        return new DayResult(confirmed, cancelled, credited);
+        return new DayResult(confirmed, cancelled, changes);
     }
 
     private static SpecialEvent eventOn(List<SpecialEvent> events, LessonInstance instance, LocalDate date) {

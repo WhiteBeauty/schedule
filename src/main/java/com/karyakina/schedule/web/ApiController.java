@@ -468,6 +468,11 @@ public class ApiController {
         return ResponseEntity.ok(record);
     }
 
+    @ExceptionHandler(HourAccountingService.PlanLimitException.class)
+    public ResponseEntity<Map<String, String>> hoursOutsidePlan(HourAccountingService.PlanLimitException error) {
+        return ResponseEntity.badRequest().body(Map.of("error", error.getMessage()));
+    }
+
     @GetMapping("/monthly/export/csv")
     public ResponseEntity<byte[]> exportMonthlyCsv(
             @RequestParam(required = false) Integer year,
@@ -531,18 +536,19 @@ public class ApiController {
             @RequestParam int month,
             @RequestParam(required = false) String orgName,
             @RequestParam(required = false) String directorName,
+            @RequestParam(defaultValue = "false") boolean includeTeachers,
+            @RequestParam(required = false) Long teacherId,
+            @RequestParam(required = false) Long groupId,
             Authentication authentication) {
-        User user = userRepository.findByEmail(authentication.getName())
-                .orElseThrow(() -> new RuntimeException("User not found"));
-        if (user.getRole() != User.Role.ADMIN) {
-            return ResponseEntity.status(403).build();
-        }
+        Long effectiveTeacher = calendarTeacher(teacherId, authentication);
         if (month < 1 || month > 12) {
             return ResponseEntity.badRequest().build();
         }
         try {
-            byte[] bytes = scheduleExportService.exportMonth(year, month, orgName, directorName);
-            String filename = "raspisanie_" + year + "_" + (month < 10 ? "0" + month : month) + ".xlsx";
+            byte[] bytes = scheduleExportService.exportMonth(year, month, orgName, directorName,
+                    includeTeachers, effectiveTeacher, groupId);
+            var period = AcademicYearUtil.monthOf(year, month);
+            String filename = "raspisanie_" + period + ".xlsx";
             return ResponseEntity.ok()
                     .header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
                     .header("Content-Disposition", "attachment;filename=" + filename)

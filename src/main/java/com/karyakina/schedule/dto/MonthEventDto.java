@@ -11,6 +11,7 @@ public record MonthEventDto(
         String disciplineName,
         LocalDate startDate,
         LocalDate endDate,
-        Long teacherId
+        Long teacherId,
+        @com.fasterxml.jackson.annotation.JsonIgnore String teacherName
 ) {
 }

@@ -3,9 +3,12 @@ package com.karyakina.schedule.service;
 import com.karyakina.schedule.component.DataInitializer;
 import com.karyakina.schedule.domain.*;
 import com.karyakina.schedule.dto.GenerationRequestDTO;
+import com.karyakina.schedule.dto.MissingResourceRequest;
+import com.karyakina.schedule.dto.MonthLessonDto;
 import com.karyakina.schedule.repository.*;
 import com.karyakina.schedule.service.generator.GenerationGrid;
 import com.karyakina.schedule.util.AcademicYearUtil;
+import com.zaxxer.hikari.HikariDataSource;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DateUtil;
@@ -25,12 +28,14 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
+import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.when;
@@ -104,6 +109,8 @@ class ScheduleWorkflowTest {
     @Autowired CuratorshipRepository curators;
     @Autowired DataInitializer initializer;
     @Autowired MockMvc mvc;
+    @Autowired ScheduleWriteLock writeLock;
+    @Autowired DataSource dataSource;
     @MockBean Clock clock;
 
     StudyGroup group;
@@ -169,6 +176,50 @@ class ScheduleWorkflowTest {
     }
 
     @Test
+    @Timeout(25)
+    void concurrentWipesWaitBeforeTakingDatabaseConnections() throws Exception {
+        pair(load, MONDAY, 0, "1");
+        var pool = dataSource.unwrap(HikariDataSource.class).getHikariPoolMXBean();
+        var waiters = new ConcurrentLinkedQueue<Thread>();
+        var attempts = new ArrayList<Future<Integer>>();
+        int workers = 6;
+        try (var executor = Executors.newCachedThreadPool()) {
+            writeLock.runExclusive(() -> {
+                for (int i = 0; i < workers; i++) {
+                    attempts.add(executor.submit(() -> {
+                        waiters.add(Thread.currentThread());
+                        return deletion.wipeSchedule(YEAR, null, null).getDeletedPairs();
+                    }));
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline
+                        && (waiters.size() < workers || !waiters.stream().allMatch(this::waitingForScheduleWrite))) {
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                }
+                assertThat(waiters).hasSize(workers).allMatch(this::waitingForScheduleWrite);
+                assertThat(pool.getActiveConnections()).isZero();
+                try {
+                    assertThat(executor.submit(() -> schedules.count()).get(2, TimeUnit.SECONDS)).isEqualTo(1L);
+                } catch (Exception e) {
+                    throw new AssertionError("Чтение расписания заблокировано ожидающими операциями", e);
+                }
+                return null;
+            });
+            int deleted = 0;
+            for (var attempt : attempts) {
+                deleted += attempt.get(5, TimeUnit.SECONDS);
+            }
+            assertThat(deleted).isOne();
+        }
+        assertThat(users.findByEmail(BOOTSTRAP)).isPresent();
+    }
+
+    private boolean waitingForScheduleWrite(Thread thread) {
+        return Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+                frame.getClassName().equals(ScheduleWriteLock.class.getName()) && frame.getMethodName().equals("acquire"));
+    }
+
+    @Test
     void overlapAndWrongYearAreRejectedWhileTouchingIntervalsAreAllowed() {
         pair(load, MONDAY, 0, "1");
         int week = AcademicYearUtil.academicWeek(MONDAY, YEAR);
@@ -228,7 +279,7 @@ class ScheduleWorkflowTest {
         group.setMaxWeeklyPairs(1);
         groups.save(group);
         plan(load, 2, 0);
-        pair(load, end.minusWeeks(1), 0, "1");
+        var past = pair(load, end.minusWeeks(1), 0, "1");
         var extra = pair(load, end, 0, "1");
         var waiting = newLoad(newTeacher("Ожидающий"), group, subject);
         plan(waiting, 2, 0);
@@ -250,8 +301,15 @@ class ScheduleWorkflowTest {
         assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
         assertThat(instances.findByScheduleIdAndLessonDate(extra.getId(), end).orElseThrow().getStatus())
                 .isEqualTo(LessonInstance.Status.CANCELLED);
-        assertThat(calendar.getRange(end, end, YEAR, null, group.getId(), false).lessons())
+        assertThat(calendar.getRange(end, end, YEAR, null, group.getId(), true).lessons())
                 .singleElement().satisfies(l -> assertThat(l.actualTeacherName()).isEqualTo("Ожидающий"));
+        assertThat(calendar.getRange(end.minusWeeks(1), end.minusWeeks(1), YEAR, teacher.getId(), null, true).lessons())
+                .singleElement().satisfies(l -> {
+                    assertThat(l.scheduleId()).isEqualTo(past.getId());
+                    assertThat(l.status()).isEqualTo("CONFIRMED");
+                });
+        assertThat(notices.findForTeacher(teacher.getId())).anySatisfy(n ->
+                assertThat(n.getMessage()).contains("Причина", "Все часы по этой нагрузке за семестр уже зачтены"));
         assertThat(schedules.findByTeacherLoadId(waiting.getId())).singleElement()
                 .satisfies(row -> assertThat(row.getSemester()).isOne());
         assertThat(schedules.findByTeacherLoadId(spring.getId())).isEmpty();
@@ -649,6 +707,71 @@ class ScheduleWorkflowTest {
         assertThat(schedules.findById(row.getId()).orElseThrow().getTeacherLoad().getId()).isEqualTo(original.getId());
         assertThatThrownBy(() -> imports.importFile(revised, YEAR, null, "test", target, comparison.version()))
                 .hasMessageContaining("изменились");
+    }
+
+    @Test
+    void automaticCreditReopensTheFirstAvailableWeekAndKeepsManualCancellationsVisible() {
+        when(clock.instant()).thenReturn(MONDAY.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 2, 0);
+        timetable.scheduledAutoDeduct();
+        var weekly = timetable.createSchedule(load.getId(), DayOfWeek.MONDAY, GenerationGrid.start(0),
+                GenerationGrid.end(0), "1", null, YEAR, 1);
+        weekly.setActiveFromWeek(AcademicYearUtil.academicWeek(MONDAY.minusWeeks(1), YEAR));
+        schedules.save(weekly);
+        LocalDate cancellationDate = MONDAY.plusWeeks(3).plusDays(1);
+        var manual = pair(load, cancellationDate, 0, "1");
+        journal.generateInstancesForDate(cancellationDate, YEAR);
+        journal.cancelInstance(instances.findByScheduleIdAndLessonDate(manual.getId(), cancellationDate).orElseThrow().getId(),
+                "Отмена диспетчером", "test");
+        group.setMaxWeeklyPairs(1);
+        groups.save(group);
+
+        var waiting = newLoad(newTeacher("Ожидающий"), group, subject);
+        plan(waiting, 2, 0);
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1)
+                .teacherLoadId(waiting.getId()).hours(2).reason("Автосоставление: не хватило мест").build());
+
+        timetable.scheduledAutoDeduct();
+
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
+        assertThat(instances.findByScheduleIdAndLessonDate(weekly.getId(), MONDAY.minusWeeks(1)).orElseThrow().getStatus())
+                .isEqualTo(LessonInstance.Status.CONFIRMED);
+        assertThat(calendar.getRange(MONDAY, cancellationDate, YEAR, null, group.getId(), true).lessons())
+                .hasSize(2).noneMatch(lesson -> lesson.scheduleId().equals(weekly.getId()))
+                .anySatisfy(lesson -> {
+                    assertThat(lesson.scheduleId()).isEqualTo(manual.getId());
+                    assertThat(lesson.status()).isEqualTo("CANCELLED");
+                    assertThat(lesson.note()).isEqualTo("Отмена диспетчером");
+                });
+        assertThat(calendar.getRange(MONDAY, MONDAY.plusDays(4), YEAR, waiting.getTeacher().getId(), null, true).lessons())
+                .extracting(MonthLessonDto::date).containsExactly(MONDAY);
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+    }
+
+    @Test
+    void draftWithoutPlacedPairsCanPublishTheUnplacedLoadToItsSemesterQueue() {
+        teacher.setForbiddenPairs("1,2,3,4,5");
+        teachers.save(teacher);
+        var request = new GenerationRequestDTO(YEAR, null, List.of(group.getId()), List.of(), null, false, 1);
+        var draft = generator.generateDraft(request, "test");
+
+        assertThat(draft.hasBlocking()).isFalse();
+        assertThat(draft.successSchedule()).isEmpty();
+        assertThat(draft.missingData()).extracting(MissingResourceRequest::code)
+                .contains(MissingResourceRequest.Code.UNPLACED_LESSONS);
+        assertThat(generator.latestDraft(YEAR)).hasValueSatisfying(result -> assertThat(result).containsEntry("sessionId", draft.sessionId()));
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+
+        var saved = generator.commit(draft.sessionId(), "test", generator.comparison(draft.sessionId()).version());
+        assertThat(saved.persisted()).isTrue();
+        assertThat(schedules.count()).isZero();
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).singleElement().satisfies(item -> {
+            assertThat(item.getTeacherLoadId()).isEqualTo(load.getId());
+            assertThat(item.getSemester()).isOne();
+            assertThat(item.getHours()).isPositive();
+        });
+        assertThat(generator.commit(draft.sessionId(), "test").persisted()).isTrue();
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).hasSize(1);
     }
 
     @Test

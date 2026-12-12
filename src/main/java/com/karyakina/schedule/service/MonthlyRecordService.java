@@ -73,6 +73,7 @@ public class MonthlyRecordService {
     }
 
     // правка месяца меняет и общее вычитано
+    @ScheduleWriteLock.Guarded
     @Transactional
     public MonthlyRecord adjust(Long recordId, Integer adjustedHours, String note, String changedBy) {
         MonthlyRecord rec = repository.findById(recordId)
@@ -90,6 +91,7 @@ public class MonthlyRecordService {
         return repository.save(rec);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void createMonthlyRecordsForLoad(TeacherLoad load) {
         if (!repository.findByTeacherLoadId(load.getId()).isEmpty()) return;
@@ -103,6 +105,7 @@ public class MonthlyRecordService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void initializeMonthlyRecordsForAllLoads() {
         int created = 0;
@@ -115,6 +118,7 @@ public class MonthlyRecordService {
         log.info("Created monthly records for {} teacher loads", created);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void recalculateHoursForLoad(Long loadId) {
         TeacherLoad load = loadRepository.findById(loadId).orElse(null);
@@ -122,6 +126,7 @@ public class MonthlyRecordService {
         recalculateHoursForLoad(load, scheduleRepository.findByTeacherLoadId(loadId));
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void recalculateHoursForLoad(TeacherLoad load, List<Schedule> schedulesForLoad) {
         if (load.getAcademicYear() == null) return;

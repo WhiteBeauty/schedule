@@ -131,6 +131,7 @@ public class ApiController {
                         && user.getTeacher().getId().equals(load.getTeacher().getId()))));
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/loads/{id}/read-hours")
     public ResponseEntity<TeacherLoad> updateReadHours(@PathVariable Long id,
                                                         @RequestBody Map<String, Integer> body,
@@ -445,6 +446,7 @@ public class ApiController {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @org.springframework.transaction.annotation.Transactional
     @PostMapping("/monthly/{recordId}/adjust")
     public ResponseEntity<MonthlyRecord> adjustMonthly(@PathVariable Long recordId,
@@ -712,6 +714,7 @@ public class ApiController {
         return ResponseEntity.ok(hourAccountingService.progressToDate(year, semester, null));
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/schedule")
     public ResponseEntity<?> createScheduleEntry(
             @RequestBody Map<String, Object> body,
@@ -823,6 +826,7 @@ public class ApiController {
         return ResponseEntity.ok().build();
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/schedule/wipe")
     public ResponseEntity<?> wipeSchedule(
             @RequestParam(name = "academicYear", required = false) Integer academicYear,
@@ -857,6 +861,7 @@ public class ApiController {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/admin/wipe-all-except-admins")
     public ResponseEntity<?> wipeAllExceptAdmins(
             @RequestParam(name = "confirm", required = false) String confirm,
@@ -1182,6 +1187,7 @@ public class ApiController {
         return ResponseEntity.ok(monthScheduleService.getRange(from, to, academicYear, calendarTeacher(teacherId, authentication), groupId, true));
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/pairs")
     public ResponseEntity<?> createPair(
             @RequestBody Map<String, Object> body,
@@ -1275,6 +1281,7 @@ public class ApiController {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @DeleteMapping("/pairs/{id}")
     public ResponseEntity<?> deletePair(
             @PathVariable Long id,
@@ -1306,6 +1313,7 @@ public class ApiController {
         return ResponseEntity.ok().build();
     }
 
+    @ScheduleWriteLock.Guarded
     @PutMapping("/pairs/{id}")
     public ResponseEntity<?> updatePair(
             @PathVariable Long id,
@@ -1394,6 +1402,7 @@ public class ApiController {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/sick-leaves")
     public ResponseEntity<?> createSickLeave(
             @RequestBody Map<String, Object> body,
@@ -1466,6 +1475,7 @@ public class ApiController {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @DeleteMapping("/sick-leaves/{id}")
     @org.springframework.transaction.annotation.Transactional
     public ResponseEntity<Void> deleteSickLeave(

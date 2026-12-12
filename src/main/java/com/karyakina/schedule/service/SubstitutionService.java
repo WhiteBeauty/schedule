@@ -26,10 +26,8 @@ public class SubstitutionService {
     private final MonthScheduleService calendar;
     private final NotificationService notificationService;
 
-    private final ScheduleWriteLock writeLock;
 
     private SubstitutionRequest lockOffer(Long requestId, Teacher teacher) {
-        writeLock.holdUntilCommit();
         Long lessonId = substitutionRequestRepository.lessonId(requestId).orElseThrow(() -> new IllegalStateException("Заявка не найдена"));
         lessonInstanceRepository.lockById(lessonId).orElseThrow();
         teacherRepository.lockById(teacher.getId()).orElseThrow();
@@ -38,6 +36,7 @@ public class SubstitutionService {
         return offer;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public SubstitutionRequest acceptSubstitution(Long requestId, Teacher respondingTeacher) {
         SubstitutionRequest request = lockOffer(requestId, respondingTeacher);
@@ -91,6 +90,7 @@ public class SubstitutionService {
         return request;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public SubstitutionRequest declineSubstitution(Long requestId, Teacher respondingTeacher) {
         SubstitutionRequest request = lockOffer(requestId, respondingTeacher);

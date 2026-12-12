@@ -29,6 +29,10 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.concurrent.locks.ReentrantLock;
@@ -52,10 +56,12 @@ public class ScheduleService {
     private final HoursRecalculationService recalculation;
     private final TaskScheduler taskScheduler;
 
-    @Value("${app.auto-deduct-cron:0 */15 6-23 * * *}")
+    @Value("${app.auto-deduct-cron:0 */5 6-23 * * *}")
     private String autoDeductCron;
 
     private final ReentrantLock deductLock = new ReentrantLock();
+    private final Set<Integer> checkedCompletedYears = new HashSet<>();
+    private final Map<Integer, Map<Integer, Set<Long>>> unprocessedCredits = new HashMap<>();
 
     public List<Schedule> findByYear(Integer year) {
         return scheduleRepository.findByAcademicYear(year);
@@ -151,6 +157,7 @@ public class ScheduleService {
         return List.copyOf(conflicts);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Schedule createSchedule(Long teacherLoadId, DayOfWeek dayOfWeek, LocalTime startTime,
                                    LocalTime endTime, String classroom, Integer academicWeek, Integer academicYear) {
@@ -164,13 +171,13 @@ public class ScheduleService {
         return sem == 0 ? 2 : sem;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Schedule createSchedule(Long teacherLoadId, DayOfWeek dayOfWeek, LocalTime startTime,
                                    LocalTime endTime, String classroom, Integer academicWeek, Integer academicYear,
                                    Integer semester) {
         TeacherLoad load = loadRepository.findById(teacherLoadId)
                 .orElseThrow(() -> new RuntimeException("TeacherLoad not found: " + teacherLoadId));
-        writeLock.holdUntilCommit();
         if (!academicYear.equals(load.getAcademicYear())) throw new IllegalStateException("Нагрузка относится к другому учебному году");
         if (load.getTeacher() == null) {
             throw new IllegalStateException("У нагрузки «" + load.getDiscipline().getName() + "» ("
@@ -274,14 +281,15 @@ public class ScheduleService {
         return new EditPlan(old, next, effective, split);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Schedule updateSchedule(Long id, DayOfWeek day, LocalTime start, LocalTime end, String room, Integer week) {
         return updateSchedule(id, day, start, end, room, week, null);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Schedule updateSchedule(Long id, DayOfWeek day, LocalTime start, LocalTime end, String room, Integer week, String version) {
-        writeLock.holdUntilCommit();
         EditPlan plan = previewEdit(id, day, start, end, room, week);
         if (version != null && !plan.version().equals(version)) throw new IllegalStateException("Расписание изменилось. Повторите сравнение");
         Schedule old = plan.before();
@@ -308,62 +316,71 @@ public class ScheduleService {
     public void autoDeductHours(Integer academicYear) {
         deductLock.lock();
         try {
-            writeLock.runExclusive(() -> deductLocked(academicYear));
+            deductLocked(academicYear);
         } finally {
             deductLock.unlock();
         }
     }
 
-    private void deductLocked(Integer academicYear) {
-        java.time.LocalDateTime now = java.time.LocalDateTime.now(clock);
+    private void deductLocked(int academicYear) {
+        var now = java.time.LocalDateTime.now(clock);
         LocalDate today = now.toLocalDate();
-        int semester = com.karyakina.schedule.util.AcademicYearUtil.getCurrentSemester();
         LocalDate from = AcademicYearUtil.semesterStart(1, academicYear);
-        LocalDate last = AcademicYearUtil.semesterEnd(2, academicYear);
-        LocalDate until = today.isBefore(last) ? today : last;
+        LocalDate yearEnd = AcademicYearUtil.semesterEnd(2, academicYear);
+        LocalDate until = today.isBefore(yearEnd) ? today : yearEnd;
         if (until.isBefore(from)) return;
-        var schedules = scheduleRepository.findByAcademicYear(academicYear).stream().collect(Collectors.groupingBy(Schedule::getDayOfWeek));
-        if (schedules.isEmpty()) return;
-        var events = specialEventRepository.findByAcademicYear(academicYear);
-        TransactionTemplate tx = new TransactionTemplate(transactionManager);
 
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
         int confirmed = 0;
         int cancelled = 0;
-        int failedDays = 0;
-        var credits = new java.util.HashMap<Integer, java.util.Set<Long>>();
-        for (LocalDate date = from; !date.isAfter(until); date = date.plusDays(1)) {
-            if (AcademicYearUtil.isVacation(date)) continue;
-            LocalDate day = date;
-            List<Schedule> slots = schedules.get(day.getDayOfWeek());
-            if (slots == null) continue;
+        LocalDate retryFrom = null;
+        var credits = unprocessedCredits.computeIfAbsent(academicYear, key -> new HashMap<>());
+        for (LocalDate day = from; !day.isAfter(until); day = day.plusDays(1)) {
+            if (AcademicYearUtil.isVacation(day) || !AcademicYearUtil.isWorkDay(day)) continue;
+            LocalDate date = day;
             try {
-                DayResult result = tx.execute(status -> deductDay(day, academicYear, now, slots, events));
-                if (result != null) {
-                    confirmed += result.confirmed();
-                    cancelled += result.cancelled();
-                    credits.computeIfAbsent(AcademicYearUtil.semesterOfDate(day), key -> new java.util.HashSet<>()).addAll(result.credited());
+                DayResult result = writeLock.runExclusive(() -> tx.execute(status -> deductDay(date, academicYear, now)));
+                confirmed += result.confirmed();
+                cancelled += result.cancelled();
+                if (!result.credited().isEmpty()) {
+                    int term = AcademicYearUtil.semesterOfDate(date);
+                    credits.computeIfAbsent(term, key -> new HashSet<>()).addAll(result.credited());
                 }
-            } catch (Exception e) {
-                failedDays++;
-                log.error("Автосписание за {} не выполнено", day, e);
+            } catch (RuntimeException e) {
+                retryFrom = date;
+                log.error("Автосписание за {} не выполнено", date, e);
+                break;
             }
         }
-        credits.forEach((term, ids) -> recalculation.afterHoursCredited(academicYear, term, ids));
-        if (confirmed > 0 || cancelled > 0 || failedDays > 0) {
-            log.info("Автосписание (год {}, семестр {}, с {} по {}): вычитано пар {}, отменено {}, дней с ошибкой {}",
-                    academicYear, semester, from, today, confirmed, cancelled, failedDays);
+        for (var credit : List.copyOf(credits.entrySet())) {
+            recalculation.afterHoursCredited(academicYear, credit.getKey(), credit.getValue());
+            credits.remove(credit.getKey());
+        }
+        if (academicYear == AcademicYearUtil.academicYearOf(today) && !checkedCompletedYears.contains(academicYear)) {
+            recalculation.recheckCompleted(academicYear, AcademicYearUtil.semesterOfDate(today));
+            checkedCompletedYears.add(academicYear);
+        }
+        if (confirmed > 0 || cancelled > 0) {
+            log.info("Автосписание (год {}, с {} по {}): вычитано пар {}, отменено {}", academicYear, from, until, confirmed, cancelled);
+        }
+        if (retryFrom != null) {
+            throw new IllegalStateException("Автовычет прервался на дате " + retryFrom + ". Он продолжится при следующем запуске.");
         }
     }
 
-    private record DayResult(int confirmed, int cancelled, java.util.Set<Long> credited) {
+    private record DayResult(int confirmed, int cancelled, Set<Long> credited) {
     }
 
-    private DayResult deductDay(LocalDate date, Integer academicYear, java.time.LocalDateTime now,
-                                List<Schedule> slots, List<SpecialEvent> events) {
-        var credited = new java.util.HashSet<Long>();
+    private DayResult deductDay(LocalDate date, Integer academicYear, java.time.LocalDateTime now) {
+        var slots = scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, date.getDayOfWeek());
+        if (slots.isEmpty()) return new DayResult(0, 0, Set.of());
+        List<LessonInstance> instances = lessonInstanceService.generateInstancesForDate(date, academicYear, slots);
+        if (instances.isEmpty()) return new DayResult(0, 0, Set.of());
+
+        var events = specialEventRepository.findByAcademicYearAndStartDateLessThanEqualAndEndDateGreaterThanEqual(academicYear, date, date);
+        var credited = new HashSet<Long>();
         int confirmed = 0;
         int cancelled = 0;
-        List<LessonInstance> instances = lessonInstanceService.generateInstancesForDate(date, academicYear, slots);
 
         for (LessonInstance instance : instances) {
             if (instance.getSchedule() == null || instance.getSchedule().getEndTime() == null) continue;
@@ -416,7 +433,7 @@ public class ScheduleService {
         }
     }
 
-    @Scheduled(cron = "${app.auto-deduct-cron:0 */15 6-23 * * *}")
+    @Scheduled(cron = "${app.auto-deduct-cron:0 */5 6-23 * * *}")
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void scheduledAutoDeduct() {
         // списание после сохранения ещё идёт значит оно и так всё засчитает
@@ -426,7 +443,7 @@ public class ScheduleService {
         }
         try {
             log.info("Running scheduled auto-deduct hours...");
-            writeLock.runExclusive(() -> deductLocked(AcademicYearUtil.academicYearOf(LocalDate.now(clock))));
+            deductLocked(AcademicYearUtil.academicYearOf(LocalDate.now(clock)));
             log.info("Auto-deduct completed successfully");
         } catch (Exception e) {
             log.error("Error during auto-deduct: {}", e.getMessage(), e);

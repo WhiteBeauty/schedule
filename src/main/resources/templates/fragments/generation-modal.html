@@ -26,6 +26,8 @@
             .gen-input:focus-visible, .gen-issue-row:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
             .gen-stack { display:flex; align-items:center; justify-content:space-between; gap:0.75rem; margin-bottom:0.75rem; }
             .gen-stack-counter { font-size:0.75rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); }
+            .gen-result-anchor { scroll-margin-top: 16px; margin-bottom: 0.75rem; }
+            .gen-result-anchor:empty { margin-bottom: 0; }
             .gen-avail { margin-top:1rem; border-top:1px solid var(--border); padding-top:0.75rem; }
             .gen-avail > summary { cursor:pointer; font-weight:600; font-size:0.9rem; list-style:none; display:flex; gap:0.5rem; align-items:baseline; flex-wrap:wrap; }
             .gen-avail > summary::-webkit-details-marker { display:none; }
@@ -97,10 +99,10 @@
         <div class="card" id="genResultCard" style="display:none; margin-bottom:1.5rem;">
             <div class="card-header"><span class="card-title">Автосоставление расписания</span></div>
             <p id="draftLifetime" class="page-heading-sub">Черновик доступен 12 часов с последнего открытия или изменения и до перезапуска приложения. После публикации пары остаются в расписании.</p>
+            <div id="genSummary" class="gen-result-anchor" tabindex="-1"></div>
+            <div id="genWarnings" class="gen-result-anchor" tabindex="-1" aria-live="polite"></div>
+            <div id="genIssues" class="gen-result-anchor" tabindex="-1"></div>
             <section id="genComparison" aria-live="polite"></section>
-            <div id="genSummary" style="margin-bottom:0.75rem;"></div>
-            <div id="genIssues" style="margin-bottom:0.75rem;"></div>
-            <div id="genWarnings" style="margin-bottom:0.75rem;"></div>
             <div style="max-height:420px; overflow-y:auto; margin-bottom:0.75rem;">
                 <table class="table" style="margin:0;">
                     <thead>

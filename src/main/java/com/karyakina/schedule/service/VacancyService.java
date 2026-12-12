@@ -75,6 +75,7 @@ public class VacancyService {
         return rows;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public AssignResult assign(Long loadId, Long teacherId, String adminName) {
         TeacherLoad load = loadRepository.findById(loadId)

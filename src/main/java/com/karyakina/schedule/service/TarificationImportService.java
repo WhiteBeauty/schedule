@@ -25,7 +25,6 @@ public class TarificationImportService {
 
     private final ImportPersistenceService persistenceService;
     private final TarificationRepository tarificationRepository;
-    private final ScheduleWriteLock writeLock;
 
     private static final int GROUP_BLOCK_WIDTH = 4;
     private static final Pattern LEADING_NUMBER = Pattern.compile("(\\d+)");
@@ -50,6 +49,7 @@ public class TarificationImportService {
         public String fatalError;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public ImportReportDto importFile(MultipartFile file, Integer academicYear, String tarificationName,
                                       String importedBy) {
@@ -80,6 +80,7 @@ public class TarificationImportService {
         return comparison(file, target, persistenceService.planTarification(parsed.rows, tariff));
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public ImportReportDto importFile(MultipartFile file, Integer academicYear, String tarificationName,
                                       String importedBy, Long target, String version) {
@@ -108,7 +109,6 @@ public class TarificationImportService {
         String name = tarificationName != null && !tarificationName.isBlank()
                 ? tarificationName.trim()
                 : (originalFileName != null ? originalFileName : "Тарификация " + academicYear);
-        writeLock.holdUntilCommit();
         Tarification tarification = target == null ? Tarification.builder().name(name).academicYear(academicYear)
                 .sourceFileName(originalFileName).importedBy(importedBy).build()
                 : tarificationRepository.lockById(target).filter(t -> t.getAcademicYear().equals(academicYear))

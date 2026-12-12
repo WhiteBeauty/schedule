@@ -66,19 +66,18 @@ public class ScheduleGeneratorService {
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
     private final com.karyakina.schedule.repository.SpecialEventRepository specialEventRepository;
 
-    private final ScheduleWriteLock writeLock;
-
     private static final int APPROX_WEEKS_PER_YEAR = 36;
     private static final int DEFAULT_GROUP_MAX_PAIRS_PER_DAY = 5;
     private static final int GROUP_MAX_WEEKLY_PAIRS = 18;
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public GenerationResultDTO generateInteractive(GenerationRequestDTO request, String adminName) {
         return generateInteractive(request, adminName, Set.of());
     }
 
     // черновик из окна автосоставления его можно открыть снова если окно закрыли
-    @Transactional
+    @Transactional(readOnly = true)
     public GenerationResultDTO generateDraft(GenerationRequestDTO request, String adminName) {
         GenerationRequestDTO preview = request == null ? null : new GenerationRequestDTO(request.academicYear(),
                 request.tarificationId(), request.groupIds(), request.manualLoad(), request.grid(), false, request.semester());
@@ -135,9 +134,8 @@ public class ScheduleGeneratorService {
                 session.getBaseFingerprint() != null && session.getBaseFingerprint() != inputFingerprint(session, existing), draftVersion(session));
     }
 
-    @Transactional
+    @ScheduleWriteLock.Guarded
     public boolean discardDraft(String id) {
-        writeLock.holdUntilCommit();
         var session = sessionStore.find(id).orElse(null);
         if (session == null) return true;
         synchronized (session) {
@@ -152,6 +150,7 @@ public class ScheduleGeneratorService {
     }
 
     // rebuildGroupIds это группы чью неделю собираем заново а не дописываем
+    @ScheduleWriteLock.Guarded
     @Transactional
     public GenerationResultDTO generateInteractive(GenerationRequestDTO request, String adminName,
                                                    Set<Long> rebuildGroupIds) {
@@ -167,6 +166,7 @@ public class ScheduleGeneratorService {
         return result;
     }
 
+    @ScheduleWriteLock.Guarded
     public GenerationResultDTO applyDecisions(String sessionId, List<ResolutionDecision> decisions, String adminName) {
         GenerationSessionStore.Session session = sessionStore.find(sessionId).orElse(null);
         if (session == null) {
@@ -193,14 +193,15 @@ public class ScheduleGeneratorService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public GenerationResultDTO commit(String sessionId, String adminName) {
         return commit(sessionId, adminName, null);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public GenerationResultDTO commit(String sessionId, String adminName, String version) {
-        writeLock.holdUntilCommit();
         GenerationSessionStore.Session session = sessionStore.find(sessionId).orElse(null);
         if (session == null) {
             return GenerationResultDTO.failed(sessionId, MissingResourceRequest.technical(
@@ -226,7 +227,11 @@ public class ScheduleGeneratorService {
         }
         try {
             List<SolverResult.PlacedPair> draft = new ArrayList<>(session.getDraft());
-            if (draft.isEmpty()) {
+            if (session.getLastResult() != null && session.getLastResult().hasBlocking()) {
+                return session.getLastResult();
+            }
+            boolean hasUnplaced = session.getLastIssues().stream().anyMatch(issue -> issue.code() == MissingResourceRequest.Code.UNPLACED_LESSONS);
+            if (draft.isEmpty() && !hasUnplaced) {
                 return run(session, adminName);
             }
             if (session.getBaseFingerprint() != null && session.getBaseFingerprint()
@@ -306,6 +311,7 @@ public class ScheduleGeneratorService {
     }
 
     // ничего не встало сохранять нечего но в облако не вставших пар записать надо
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void rememberUnplaced(String sessionId) {
         sessionStore.find(sessionId).ifPresent(this::saveUnresolvedFromGeneration);

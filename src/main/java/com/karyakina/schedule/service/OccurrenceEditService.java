@@ -29,7 +29,6 @@ public class OccurrenceEditService {
     private final SpecialEventRepository events;
     private final MonthlyRecordService monthly;
     private final SettingsService settings;
-    private final ScheduleWriteLock lock;
     private final NotificationService notifications;
 
     public record Move(Long scheduleId, LocalDate from, LocalDate to, LocalTime start, String room, Long swapId, String reason) {
@@ -187,9 +186,9 @@ public class OccurrenceEditService {
                 .mapToInt(b -> b.length() - b.nextSetBit(0) - b.cardinality()).sum();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Preview publish(Move move, String expectedVersion, String author) {
-        lock.holdUntilCommit();
         Preview preview = preview(move);
         if (!preview.version().equals(expectedVersion)) throw new IllegalStateException("Расписание изменилось. Откройте сравнение ещё раз");
         String reason = move.reason() == null || move.reason().isBlank()

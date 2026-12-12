@@ -44,6 +44,7 @@ public class AdminDeletionService {
     private final LessonInstanceService lessonInstanceService;
     private final org.springframework.beans.factory.ObjectProvider<com.karyakina.schedule.component.DataInitializer> dataInitializerProvider;
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteTeacherCompletely(Long teacherId) {
         Teacher teacher = teacherRepository.findById(teacherId)
@@ -80,6 +81,7 @@ public class AdminDeletionService {
         log.info("Преподаватель полностью удалён: {} (id={})", teacher.getFullName(), teacherId);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteDisciplineCompletely(Long disciplineId) {
         Discipline discipline = disciplineRepository.findById(disciplineId)
@@ -98,6 +100,7 @@ public class AdminDeletionService {
                 discipline.getName(), disciplineId, loads.size());
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteGroupCompletely(Long groupId) {
         StudyGroup group = groupRepository.findById(groupId)
@@ -120,6 +123,7 @@ public class AdminDeletionService {
                 group.getName(), groupId, loads.size());
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public WipeScheduleResultDto wipeSchedule(Integer academicYear, DayOfWeek dayOfWeek, Integer academicWeek) {
         List<Schedule> schedules;
@@ -141,10 +145,11 @@ public class AdminDeletionService {
             scope = "весь учебный год " + academicYear;
         }
 
-        int count = schedules.size();
+        List<Schedule> toDelete = withoutFinishedSemesters(schedules);
+        int count = toDelete.size();
 
         Map<Long, List<Schedule>> byTeacher = new HashMap<>();
-        for (Schedule s : schedules) {
+        for (Schedule s : toDelete) {
             if (s.getTeacherLoad() == null || s.getTeacherLoad().getTeacher() == null) continue;
             byTeacher.computeIfAbsent(s.getTeacherLoad().getTeacher().getId(), k -> new ArrayList<>()).add(s);
         }
@@ -161,7 +166,6 @@ public class AdminDeletionService {
             }
         }
 
-        List<Schedule> toDelete = withoutFinishedSemesters(schedules);
         deleteSchedulesCascade(toDelete, true);
         if (dayOfWeek == null && academicWeek == null) {
             List<Long> stale = unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear)
@@ -199,6 +203,7 @@ public class AdminDeletionService {
     }
 
     // недельные пары группы в семестре вместе с их занятиями чтобы собрать неделю заново
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int deleteGroupWeek(Long groupId, int academicYear, int semester) {
         List<Schedule> week = scheduleRepository.findByAcademicYear(academicYear).stream()
@@ -212,6 +217,7 @@ public class AdminDeletionService {
         return week.size();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteScheduleEntryCompletely(Long scheduleId) {
         Schedule schedule = scheduleRepository.findById(scheduleId)
@@ -219,6 +225,7 @@ public class AdminDeletionService {
         deleteSchedulesCascade(List.of(schedule), true);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteTeacherLoadCompletely(Long loadId) {
         TeacherLoad load = loadRepository.findById(loadId)
@@ -237,6 +244,7 @@ public class AdminDeletionService {
         return tokens;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Map<String, Object> splitMergedGroupsAndDisciplines() {
         List<TeacherLoad> allLoads = loadRepository.findAll();
@@ -357,8 +365,7 @@ public class AdminDeletionService {
         List<Long> scheduleIds = schedules.stream().map(Schedule::getId).collect(Collectors.toList());
         List<LessonInstance> instances = lessonInstanceRepository.findByScheduleIdIn(scheduleIds);
         if (revertHours) {
-            instances.forEach(li -> lessonInstanceService.revertHoursBeforeDelete(li,
-                    "Удаление пары из расписания (" + li.getLessonDate() + ")"));
+            lessonInstanceService.revertHoursBeforeScheduleDeletion(instances);
         }
         deleteInstancesWithSubstitutions(instances);
         scheduleRepository.deleteAll(schedules);
@@ -385,6 +392,7 @@ public class AdminDeletionService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public WipeDatabaseResultDto wipeAllExceptAdmins() {
         ticketRepository.deleteAllInBatch();

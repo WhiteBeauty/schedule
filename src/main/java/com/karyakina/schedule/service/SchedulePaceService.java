@@ -76,6 +76,7 @@ public class SchedulePaceService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public List<PaceAdjustmentSuggestion> checkPace(int academicYear, int semester) {
         List<PaceAdjustmentSuggestion> created = new ArrayList<>();
@@ -168,6 +169,7 @@ public class SchedulePaceService {
         return created;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public PaceAdjustmentSuggestion accept(Long suggestionId) {
         PaceAdjustmentSuggestion suggestion = suggestionRepository.findById(suggestionId)
@@ -198,6 +200,7 @@ public class SchedulePaceService {
         return suggestionRepository.save(suggestion);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public PaceAdjustmentSuggestion decline(Long suggestionId) {
         PaceAdjustmentSuggestion suggestion = suggestionRepository.findById(suggestionId)

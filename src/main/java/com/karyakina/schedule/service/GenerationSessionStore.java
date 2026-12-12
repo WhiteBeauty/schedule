@@ -223,7 +223,9 @@ public class GenerationSessionStore {
                 .filter(s -> s.isUserDraft() && !s.isPersisted() && s.getLastResult() != null
                         && Integer.valueOf(academicYear).equals(s.getAcademicYear())
                         && s.getLastResult().status() != com.karyakina.schedule.dto.GenerationResultDTO.Status.FAILED
-                        && (!s.getDraft().isEmpty() || s.getLastResult().hasBlocking()))
+                        && (!s.getDraft().isEmpty() || s.getLastResult().hasBlocking()
+                          || s.getLastResult().missingData().stream().anyMatch(issue ->
+                              issue.code() == com.karyakina.schedule.dto.MissingResourceRequest.Code.UNPLACED_LESSONS)))
                 .max(java.util.Comparator.comparing(Session::getTouchedAt));
     }
 

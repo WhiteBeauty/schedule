@@ -54,8 +54,8 @@ public class SickLeaveReschedulingService {
     private final GroupWindowService groupWindowService;
     private final HoursRecalculationService hoursRecalculationService;
     private final SettingsService settingsService;
-    private final ScheduleWriteLock writeLock;
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public RescheduleResultDTO handleTeacherSickLeave(Long teacherId, LocalDate startDate, LocalDate endDate) {
         try {
@@ -74,7 +74,6 @@ public class SickLeaveReschedulingService {
                         "Преподаватель #" + teacherId + " не найден."));
             }
 
-            writeLock.holdUntilCommit();
             SickLeave sickLeave = findOrCreateSickLeave(teacher, startDate, endDate);
 
             List<LessonInstance> affected = collectAffectedLessons(teacher, sickLeave, startDate, endDate);
@@ -179,6 +178,7 @@ public class SickLeaveReschedulingService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int revertSickLeave(Long sickLeaveId) {
         int reverted = 0;

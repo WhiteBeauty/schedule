@@ -71,6 +71,7 @@ public class MonthScheduleService {
                 if (eventBlocks(events, load, date)) continue;
 
                 LessonInstance instance = instanceByKey.get(s.getId() + "_" + date);
+                if (instance != null && LessonInstanceService.wasRemovedFromSchedule(instance)) continue;
                 String status = instance != null ? instance.getStatus().name() : "PLANNED";
                 boolean cancelled = instance != null && (instance.getStatus() == LessonInstance.Status.CANCELLED
                         || instance.getStatus() == LessonInstance.Status.INDEPENDENT_WORK);

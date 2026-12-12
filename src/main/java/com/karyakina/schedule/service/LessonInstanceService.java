@@ -11,9 +11,11 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.temporal.WeekFields;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 @Service
@@ -21,6 +23,9 @@ import java.util.Set;
 @Transactional(readOnly = true)
 @Slf4j
 public class LessonInstanceService {
+
+    private static final String RECALCULATION_CANCEL_REASON = "На оставшиеся часы семестра уже запланировано достаточно занятий";
+    private static final String HOURS_COMPLETED_REASON = "Все часы по этой нагрузке за семестр уже зачтены";
 
     private final java.time.Clock clock;
     private final LessonInstanceRepository instanceRepository;
@@ -38,11 +43,13 @@ public class LessonInstanceService {
         return instanceRepository.findByOriginalTeacherIdAndDateRange(teacherId, from, to);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public List<LessonInstance> generateInstancesForDate(LocalDate date, Integer academicYear) {
         return generateInstancesForDate(date, academicYear, scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, date.getDayOfWeek()));
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public List<LessonInstance> generateInstancesForDate(LocalDate date, Integer academicYear, List<Schedule> schedules) {
         if (com.karyakina.schedule.util.AcademicYearUtil.isVacation(date)) {
@@ -64,6 +71,7 @@ public class LessonInstanceService {
         return instanceRepository.findByLessonDateAndAcademicYear(date, academicYear);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void reassignPlannedLessons(Long loadId, Teacher replacement, LocalDateTime effective) {
         var planned = instanceRepository.findByTeacherLoadId(loadId).stream()
@@ -79,6 +87,7 @@ public class LessonInstanceService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void prepareTemplateEdit(Long scheduleId, LocalDate boundary, boolean keepHistory) {
         List<LessonInstance> affected = instanceRepository.findByScheduleIdIn(List.of(scheduleId)).stream()
@@ -98,6 +107,7 @@ public class LessonInstanceService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public LessonInstance confirmInstance(Long instanceId, String changedBy) {
         LessonInstance instance = instanceRepository.findById(instanceId)
@@ -137,6 +147,25 @@ public class LessonInstanceService {
                 && !li.getSchedule().getEndTime().isAfter(now.toLocalTime());
     }
 
+    public static boolean wasRemovedFromSchedule(LessonInstance instance) {
+        return instance.getStatus() == LessonInstance.Status.CANCELLED
+                && (Boolean.TRUE.equals(instance.getRemovedByRecalculation()) || RECALCULATION_CANCEL_REASON.equals(instance.getNote()));
+    }
+
+    public static String removalReason(boolean completed) {
+        return completed ? HOURS_COMPLETED_REASON : RECALCULATION_CANCEL_REASON;
+    }
+
+    @ScheduleWriteLock.Guarded
+    @Transactional
+    public LessonInstance removeSurplus(Long instanceId, boolean completed) {
+        LessonInstance instance = cancelInstance(instanceId, removalReason(completed),
+                "system:recalculation");
+        instance.setRemovedByRecalculation(true);
+        return instance;
+    }
+
+    @ScheduleWriteLock.Guarded
     @Transactional
     public LessonInstance cancelInstance(Long instanceId, String note, String changedBy) {
         LessonInstance instance = instanceRepository.findById(instanceId)
@@ -148,11 +177,13 @@ public class LessonInstanceService {
         }
 
         instance.setStatus(LessonInstance.Status.CANCELLED);
+        instance.setRemovedByRecalculation(null);
         instance.setCancelledAt(LocalDateTime.now());
         instance.setNote(note);
         return instanceRepository.save(instance);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public LessonInstance markIndependentWork(Long instanceId, String note, String changedBy) {
         LessonInstance instance = instanceRepository.findById(instanceId)
@@ -170,6 +201,7 @@ public class LessonInstanceService {
         return instanceRepository.save(instance);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public LessonInstance replaceInstance(Long instanceId, Teacher substitute, String note, String changedBy) {
         LessonInstance instance = instanceRepository.findById(instanceId)
@@ -198,6 +230,7 @@ public class LessonInstanceService {
         return instanceRepository.save(instance);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public TeacherLoad findOrCreateSubstituteLoad(Teacher substitute, TeacherLoad originalLoad) {
         if (originalLoad.getTeacher() != null && originalLoad.getTeacher().getId().equals(substitute.getId())) {
@@ -228,6 +261,24 @@ public class LessonInstanceService {
                 });
     }
 
+    @ScheduleWriteLock.Guarded
+    @Transactional
+    public void revertHoursBeforeScheduleDeletion(List<LessonInstance> instances) {
+        Map<TeacherLoad, Map<Integer, Integer>> removed = new HashMap<>();
+        for (LessonInstance instance : instances) {
+            if (!isCredited(instance) || instance.getTeacherLoad() == null || instance.getDurationHours() == null) continue;
+            removed.computeIfAbsent(instance.getTeacherLoad(), key -> new HashMap<>())
+                    .merge(instance.getLessonDate().getMonthValue(), instance.getDurationHours(), Integer::sum);
+        }
+        removed.forEach((load, months) -> {
+            int hours = months.values().stream().mapToInt(Integer::intValue).sum();
+            load.setReadHours(Math.max(0, load.getReadHours() - hours));
+            loadRepository.save(load);
+            months.forEach((month, count) -> upsertMonthly(load, month, -count, "Массовое удаление занятий из расписания", "system:delete"));
+        });
+    }
+
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void revertHoursBeforeDelete(LessonInstance instance, String reason) {
         if (instance.getTeacherLoad() == null || instance.getDurationHours() == null) return;
@@ -237,6 +288,7 @@ public class LessonInstanceService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public LessonInstance revertReplacement(Long instanceId, String note) {
         LessonInstance instance = instanceRepository.findById(instanceId)
@@ -258,6 +310,7 @@ public class LessonInstanceService {
         return !sickLeaveRepository.findByTeacherIdAndDateRange(teacherId, date).isEmpty();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void correctReadHours(TeacherLoad load, int newReadHours, String changedBy) {
         int delta = newReadHours - (load.getReadHours() == null ? 0 : load.getReadHours());

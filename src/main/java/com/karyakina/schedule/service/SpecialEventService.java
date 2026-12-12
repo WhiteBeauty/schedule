@@ -30,7 +30,6 @@ public class SpecialEventService {
     private final LessonInstanceService lessonInstanceService;
     private final LessonInstanceRepository lessonInstanceRepository;
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
-    private final ScheduleWriteLock writeLock;
     private final NotificationService notifications;
     private final CalendarSlotFinder slotFinder;
     private final HoursRecalculationService hoursRecalculationService;
@@ -48,6 +47,7 @@ public class SpecialEventService {
                 .sorted(java.util.Comparator.comparing(LoadOption::discipline).thenComparing(LoadOption::teacher)).toList();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public SpecialEventDtos.Result assignEvent(SpecialEvent.Type type, Long groupId, Long disciplineId,
                                                Long teacherLoadId, LocalDate startDate, LocalDate endDate,
@@ -275,6 +275,7 @@ public class SpecialEventService {
     }
 
     // после генерации снимаем пары с дней экзаменов и практик
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int reapplyEvents(int academicYear) {
         LocalDate today = LocalDate.now();
@@ -292,10 +293,10 @@ public class SpecialEventService {
         return moved;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Schedule resolveManually(Long eventId, Long teacherLoadId, LocalDate fromDate, LocalDate toDate,
                                     int pairIdx, String classroom) {
-        writeLock.holdUntilCommit();
         SpecialEvent event = specialEventRepository.findById(eventId)
                 .orElseThrow(() -> new IllegalArgumentException("Событие не найдено: " + eventId));
         TeacherLoad load = loadRepository.findById(teacherLoadId)
@@ -378,11 +379,13 @@ public class SpecialEventService {
         return unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void dismissUnresolved(Long id) {
         unresolvedRescheduleRepository.deleteById(id);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void deleteEvent(Long eventId) {
         SpecialEvent event = specialEventRepository.findById(eventId)

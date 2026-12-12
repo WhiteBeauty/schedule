@@ -59,6 +59,7 @@ public class TeacherAvailabilityService {
         }).toList();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Map<String, Object> save(Long teacherId, Map<String, Object> body) {
         Teacher teacher = teacherRepository.findById(teacherId)

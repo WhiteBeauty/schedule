@@ -119,26 +119,30 @@ public class AfterSaveService {
     private void run(Job job) {
         job.startedAt = Instant.now();
         job.status = Status.RUNNING;
-        step(job, "Снимаем пары с дней экзаменов и практик", () -> specialEventService.reapplyEvents(job.academicYear));
-        step(job, "Засчитываем прошедшие пары",
-                () -> scheduleService.autoDeductHours(job.academicYear));
-        if (settingsService.isPaceRecalculationEnabled()) {
-            for (int semester : job.semesters) {
-                step(job, "Пересчитываем часы " + semester + " семестра", () -> {
-                    HoursRecalculationService.Result r = hoursRecalculationService.recalculate(job.academicYear, semester,
-                            job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
-                    synchronized (job) {
-                        job.notes.add(semester + " семестр: добавлено доп. пар " + r.added().size() + ", снято лишних "
-                                + r.cancelled().size() + (r.unresolved().isEmpty() ? ""
-                                : ", не хватило мест " + r.unresolved().size() + " (см. «Не вставшие пары»)"));
-                    }
-                });
+        try {
+            step(job, "Снимаем пары с дней экзаменов и практик", () -> specialEventService.reapplyEvents(job.academicYear));
+            step(job, "Засчитываем прошедшие пары", () -> scheduleService.autoDeductHours(job.academicYear));
+            if (settingsService.isPaceRecalculationEnabled()) {
+                for (int semester : job.semesters) {
+                    step(job, "Пересчитываем часы " + semester + " семестра", () -> {
+                        var result = hoursRecalculationService.recalculate(job.academicYear, semester,
+                                job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
+                        synchronized (job) {
+                            job.notes.add(semester + " семестр: добавлено пар " + result.added().size() + ", снято "
+                                    + result.cancelled().size() + (result.uncoveredLoadIds().isEmpty() ? ""
+                                    : ", нагрузок в очереди " + result.uncoveredLoadIds().size()));
+                        }
+                    });
+                }
             }
-        }
-        synchronized (job) {
-            job.finishedAt = Instant.now();
-            job.status = job.errors.isEmpty() ? Status.DONE : Status.FAILED;
-            job.step = job.errors.isEmpty() ? "Готово" : "Закончено с ошибками";
+        } catch (RuntimeException error) {
+            recordFailure(job, "Досчёт расписания", error);
+        } finally {
+            synchronized (job) {
+                job.finishedAt = Instant.now();
+                job.status = job.errors.isEmpty() ? Status.DONE : Status.FAILED;
+                job.step = job.errors.isEmpty() ? "Готово" : "Закончено с ошибками";
+            }
         }
         log.info("Досчёт после сохранения закончен: {} ({} с){}", job.title,
                 Duration.between(job.startedAt, job.finishedAt).toSeconds(),
@@ -150,10 +154,14 @@ public class AfterSaveService {
         try {
             action.run();
         } catch (Exception e) {
-            log.error("Досчёт после сохранения, шаг «{}» не выполнен", name, e);
-            synchronized (job) {
-                job.errors.add(name + ": " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
-            }
+            recordFailure(job, name, e);
+        }
+    }
+
+    private void recordFailure(Job job, String name, Exception error) {
+        log.error("Досчёт после сохранения, шаг «{}» не выполнен", name, error);
+        synchronized (job) {
+            job.errors.add(name + ": " + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage()));
         }
     }
 

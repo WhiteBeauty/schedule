@@ -10,6 +10,9 @@ public interface SpecialEventRepository extends JpaRepository<SpecialEvent, Long
 
     List<SpecialEvent> findByAcademicYear(Integer academicYear);
 
+    List<SpecialEvent> findByAcademicYearAndStartDateLessThanEqualAndEndDateGreaterThanEqual(
+            Integer academicYear, LocalDate from, LocalDate to);
+
     List<SpecialEvent> findByGroupIdAndAcademicYear(Long groupId, Integer academicYear);
 
     List<SpecialEvent> findByGroupIdAndStartDateLessThanEqualAndEndDateGreaterThanEqual(

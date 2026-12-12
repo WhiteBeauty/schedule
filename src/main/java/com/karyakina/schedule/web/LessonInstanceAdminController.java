@@ -6,6 +6,7 @@ import com.karyakina.schedule.domain.User;
 import com.karyakina.schedule.repository.TeacherRepository;
 import com.karyakina.schedule.repository.UserRepository;
 import com.karyakina.schedule.service.LessonInstanceService;
+import com.karyakina.schedule.service.ScheduleWriteLock;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -25,6 +26,7 @@ public class LessonInstanceAdminController {
     private final com.karyakina.schedule.service.SettingsService settingsService;
     private final com.karyakina.schedule.service.GroupWindowService groupWindowService;
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/{id}/cancel")
     public ResponseEntity<LessonInstance> cancel(@PathVariable Long id,
                                                   @RequestBody(required = false) Map<String, String> body,

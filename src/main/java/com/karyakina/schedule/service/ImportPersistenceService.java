@@ -42,6 +42,7 @@ public class ImportPersistenceService {
         public List<String> vacancyKeptWithTeacher = new java.util.ArrayList<>();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public ImportResult applyRows(List<ImportService.ParsedRow> rows, Integer academicYear) {
         ImportResult result = new ImportResult();
@@ -107,6 +108,7 @@ public class ImportPersistenceService {
         return result;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public ImportResult applyRowsWithDecisions(List<ImportService.ParsedRow> rows, Integer academicYear,
                                                 java.util.Map<Integer, com.karyakina.schedule.dto.ImportRowDecisionDto> decisions,
@@ -239,6 +241,7 @@ public class ImportPersistenceService {
         return s == null || s.isBlank();
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int applyGroupsSheet(java.util.Map<String, String> groupDisciplines) {
         int created = 0;
@@ -252,6 +255,7 @@ public class ImportPersistenceService {
         return created;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int applyClassrooms(List<ImportService.ParsedClassroom> rooms) {
         int created = 0;
@@ -281,6 +285,7 @@ public class ImportPersistenceService {
         return created;
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public int applyTeacherDisciplines(java.util.Map<String, String> disciplinesByTeacherName) {
         int updated = 0;
@@ -364,6 +369,7 @@ public class ImportPersistenceService {
         return nameKey(l.getTeacher() == null ? null : l.getTeacher().getFullName(), l.getGroup().getName(), l.getDiscipline().getName());
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public ImportResult applyTarificationRows(List<TarificationImportService.TarificationRow> rows,
                                               Tarification tarification, TariffPlan plan) {

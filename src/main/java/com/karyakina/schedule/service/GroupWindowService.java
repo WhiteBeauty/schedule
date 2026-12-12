@@ -35,6 +35,7 @@ public class GroupWindowService {
     public record Outcome(int shiftedInDay, List<String> warnings) {
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Outcome closeWindows(Map<Long, ? extends Set<LocalDate>> holes, int academicYear, Long sickLeaveId, String reason) {
         if (holes == null || holes.isEmpty()) return new Outcome(0, List.of());

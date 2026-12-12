@@ -53,6 +53,7 @@ public class LessonInstance {
     @Column(length = 1000)
     private String note;
     private String classroomOverride;
+    private Boolean removedByRecalculation;
 
     public String effectiveClassroom() {
         return classroomOverride == null ? schedule.getClassroom() : classroomOverride;

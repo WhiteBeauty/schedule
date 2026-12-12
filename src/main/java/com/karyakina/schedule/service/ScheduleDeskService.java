@@ -82,6 +82,7 @@ public class ScheduleDeskService {
         return new Board(pending, history, helped, history.size() - helped);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Long report(Report report, Teacher teacher) {
         if (report == null || report.date() == null || report.groupId() == null || report.scheduleId() == null
@@ -107,6 +108,7 @@ public class ScheduleDeskService {
                 LocalTime.parse(lesson.startTime()), room, null, reason.substring(0, Math.min(reason.length(), 240)));
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void close(Long id, String room, String version, String author) {
         var ticket = tickets.lockById(id).orElseThrow(() -> new IllegalArgumentException("Обращение не найдено"));

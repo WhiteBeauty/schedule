@@ -114,6 +114,7 @@
     async function recoverCommit(sessionId, failed) {
         const job = await fetchAfterSave();
         if (job && job.sessionId === sessionId) {
+            watchAfterSave();
             return {
                 sessionId: sessionId, status: 'OK', persisted: true, successSchedule: [], missingData: [],
                 warnings: ['Связь с сервером прервалась, но расписание сохранено. Список пар виден в расписании.'],
@@ -236,10 +237,6 @@
         state.sessionId = draft.sessionId;
         handleResult(draft.result);
         document.getElementById('genDraftBtn').style.display = 'none';
-        const card = document.getElementById('genResultCard');
-        if (card) {
-            card.scrollIntoView({behavior: 'smooth', block: 'start'});
-        }
     }
 
     async function discardDraft() {
@@ -325,12 +322,15 @@
         handleResult(result);
         refreshDraftButton();
         if (result.persisted && typeof showToast === 'function') {
-            showToast(result.metrics && result.metrics.alreadySaved
-                ? 'Этот черновик уже был сохранён, повторно ничего не записано.'
-                : 'Расписание сохранено. Прошедшие пары и часы досчитываются в фоне, ход виден вверху.',
-                'success');
+            let message = 'Расписание сохранено. Прошедшие пары и часы досчитываются в фоне, ход виден вверху.';
+            if (result.metrics?.alreadySaved) {
+                message = 'Этот черновик уже был сохранён.';
+            } else if (result.metrics?.savedPairs === 0) {
+                message = 'Нерасставленные пары добавлены в очередь пересчёта.';
+            }
+            showToast(message, 'success');
         }
-        if (result.persisted) {
+        if (result.persisted && result.metrics?.savedPairs > 0) {
             watchAfterSave();
         }
         if (result.persisted && typeof window.loadSchedule === 'function') {
@@ -371,6 +371,18 @@
         } else {
             closeModal();
         }
+        scrollToResult(result, blockingIssues.length > 0);
+    }
+
+    function scrollToResult(result, hasBlocking) {
+        const anchorId = result.warnings?.length ? 'genWarnings' : result.missingData?.length ? 'genIssues' : 'genSummary';
+        const anchor = document.getElementById(anchorId);
+        if (!anchor) return;
+        requestAnimationFrame(() => {
+            if (state.result !== result || !anchor.getClientRects().length) return;
+            if (!hasBlocking) anchor.focus({preventScroll: true});
+            anchor.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start'});
+        });
     }
 
     function showIssue() {
@@ -491,13 +503,17 @@
         }
     }
 
+    function canPublish(result) {
+        return result.successSchedule?.length > 0 || result.missingData?.some(issue => issue.code === 'UNPLACED_LESSONS');
+    }
+
     let comparisonSequence = 0;
     async function showComparison(result, button, blocked) {
         const sequence = ++comparisonSequence;
         state.reviewVersion = null;
         const box = document.getElementById('genComparison');
         box.replaceChildren();
-        if (result.persisted || !result.sessionId || !(result.successSchedule || []).length) return;
+        if (result.persisted || !result.sessionId || !canPublish(result)) return;
         button.disabled = true;
         try {
             const response = await fetch(API + '/' + encodeURIComponent(result.sessionId) + '/comparison');
@@ -507,6 +523,11 @@
             const heading = document.createElement('h3');
             heading.textContent = 'Перед публикацией · действует с ' + data.effective;
             box.append(heading);
+            if (!data.groups.length) {
+                const note = document.createElement('p');
+                note.textContent = 'Нерасставленные пары попадут в очередь на пересчёт.';
+                box.append(note);
+            }
             for (const group of data.groups) {
                 const row = document.createElement('p');
                 row.textContent = group.group + ' · еженедельных пар ' + group.before + ' → ' + group.after +
@@ -541,6 +562,8 @@
         }[result.status] || result.status;
 
         const metrics = result.metrics || {};
+        const publicationLabel = !result.persisted ? ' — черновик'
+            : metrics.savedPairs === 0 ? ' — пары в очереди пересчёта' : ' — сохранено в расписании';
         const semesterLabel = state.currentSemester ? SEMESTER_LABEL[state.currentSemester] : null;
         const progressLabel = state.bothMode
             ? ' (семестр ' + (2 - state.semesterQueue.length) + ' из 2)'
@@ -559,7 +582,7 @@
             banner +
             (semesterLabel ? '<div style="margin-bottom:0.35rem; font-size:0.85rem; color:var(--muted);">Семестр '
                 + semesterLabel + progressLabel + '</div>' : '') +
-            '<b>' + statusText + '</b>' + (result.persisted ? ' — сохранено в расписании' : ' — черновик') +
+            '<b>' + statusText + '</b>' + publicationLabel +
             '<div class="gen-metrics">' +
             metric('Пар расставлено', (result.successSchedule || []).length) +
             metric('Не встало пар', metrics.missingPairs || 0) +
@@ -576,15 +599,13 @@
 
         const commitBtn = document.getElementById('genCommitBtn');
         const blocking = (result.missingData || []).some(function (i) { return i.severity === 'BLOCKING'; });
-        commitBtn.disabled = blocking || result.persisted || (result.successSchedule || []).length === 0;
-        commitBtn.textContent = result.persisted ? 'Сохранено' : 'Сохранить в расписание';
+        commitBtn.disabled = blocking || result.persisted || !canPublish(result);
+        commitBtn.textContent = result.persisted ? 'Сохранено'
+            : result.successSchedule?.length ? 'Сохранить в расписание' : 'Сохранить не вставшие пары';
 
         document.getElementById('genDiscardBtn').hidden = !!result.persisted || !result.sessionId;
         document.getElementById('draftLifetime').hidden = !!result.persisted;
         showComparison(result, commitBtn, blocking);
-        if (showConfirmBanner && !blocking) {
-            card.scrollIntoView({behavior: 'smooth', block: 'start'});
-        }
         if (result.persisted) {
             state.needsConfirmBanner = false;
         }

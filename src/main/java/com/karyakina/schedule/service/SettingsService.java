@@ -34,6 +34,7 @@ public class SettingsService {
         }
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void setGlobalLunch(LocalTime start, LocalTime end) {
         if (start == null || end == null || !start.isBefore(end)) {
@@ -43,6 +44,7 @@ public class SettingsService {
         upsert(GLOBAL_LUNCH_END_KEY, end.toString());
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void clearGlobalLunch() {
         settingRepository.findBySettingKey(GLOBAL_LUNCH_START_KEY).ifPresent(settingRepository::delete);
@@ -55,6 +57,7 @@ public class SettingsService {
                 .orElse(true);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public void setPaceRecalculationEnabled(boolean enabled) {
         upsert(PACE_RECALC_ENABLED_KEY, Boolean.toString(enabled));

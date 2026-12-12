@@ -19,13 +19,12 @@ public class LoadEditService {
     private final ScheduleRepository scheduleRepository;
     private final TeacherLoadService teacherLoadService;
     private final ScheduleService scheduleService;
-    private final ScheduleWriteLock writeLock;
     private final LessonInstanceService journal;
     private final java.time.Clock clock;
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public TeacherLoad update(Long id, Map<String, Object> body, String changedBy) {
-        writeLock.holdUntilCommit();
         TeacherLoad load = loadRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Нагрузка не найдена"));
 

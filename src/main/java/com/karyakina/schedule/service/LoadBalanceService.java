@@ -102,6 +102,7 @@ public class LoadBalanceService {
         return Math.max(1.0, minutes / 60.0);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public Map<String, Object> refreshAfterScheduleChange(Long teacherLoadId) {
         TeacherLoad load = loadRepository.findById(teacherLoadId)

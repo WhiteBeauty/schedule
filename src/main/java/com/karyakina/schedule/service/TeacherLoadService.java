@@ -38,11 +38,13 @@ public class TeacherLoadService {
         return loadRepository.findByTeacherIdAndYearWithDetails(teacherId, year);
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public TeacherLoad updateReadHours(Long loadId, Integer newReadHours) {
         return updateReadHours(loadId, newReadHours, "admin");
     }
 
+    @ScheduleWriteLock.Guarded
     @Transactional
     public TeacherLoad updateReadHours(Long loadId, Integer newReadHours, String changedBy) {
         TeacherLoad load = loadRepository.findById(loadId)

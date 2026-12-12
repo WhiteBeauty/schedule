@@ -1,40 +1,52 @@
 package com.karyakina.schedule.service;
 
+import org.aopalliance.intercept.MethodInterceptor;
+import org.springframework.aop.support.StaticMethodMatcherPointcutAdvisor;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.context.annotation.Role;
+import org.springframework.core.Ordered;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+import java.lang.reflect.Method;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
-// пересчёт часов и автосписание по одному иначе пересчёт видит наполовину засчитанные пары
-// или ставит доп пары в те же места что и соседний пересчёт
 @Component
-public class ScheduleWriteLock {
+@Role(BeanDefinition.ROLE_INFRASTRUCTURE)
+public final class ScheduleWriteLock extends StaticMethodMatcherPointcutAdvisor {
 
-    private static final long WAIT_MINUTES = 3;
+    @Target(ElementType.METHOD)
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface Guarded {}
 
     private final ReentrantLock lock = new ReentrantLock(true);
 
-    // внутри транзакции отпускаем только после коммита чтобы следующий увидел наши пары
-    public void holdUntilCommit() {
-        acquire();
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCompletion(int status) {
-                    lock.unlock();
-                }
-            });
-        } else {
-            lock.unlock();
-        }
+    public ScheduleWriteLock() {
+        setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
+        setAdvice((MethodInterceptor) invocation -> {
+            acquire();
+            try {
+                return invocation.proceed();
+            } finally {
+                lock.unlock();
+            }
+        });
     }
 
-    public void runExclusive(Runnable action) {
+    @Override
+    public boolean matches(Method method, Class<?> targetClass) {
+        return method.isAnnotationPresent(Guarded.class);
+    }
+
+    public <T> T runExclusive(Supplier<T> action) {
         acquire();
         try {
-            action.run();
+            return action.get();
         } finally {
             lock.unlock();
         }
@@ -42,12 +54,12 @@ public class ScheduleWriteLock {
 
     private void acquire() {
         try {
-            if (!lock.tryLock(WAIT_MINUTES, TimeUnit.MINUTES)) {
-                throw new IllegalStateException("Сейчас пересчитываются часы или засчитываются прошедшие пары, повторите через минуту");
+            if (!lock.tryLock(20, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Сейчас изменяется расписание или засчитываются часы. Повторите операцию через несколько секунд.");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Ожидание пересчёта часов прервано");
+            throw new IllegalStateException("Ожидание изменения расписания прервано", e);
         }
     }
 }

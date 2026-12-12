@@ -9,6 +9,7 @@ import com.karyakina.schedule.dto.ResolutionDecision;
 import com.karyakina.schedule.dto.ScheduleGenerationResultDto;
 import com.karyakina.schedule.repository.UserRepository;
 import com.karyakina.schedule.service.ScheduleGeneratorService;
+import com.karyakina.schedule.service.ScheduleWriteLock;
 import com.karyakina.schedule.service.SickLeaveReschedulingService;
 import com.karyakina.schedule.util.AcademicYearUtil;
 import lombok.RequiredArgsConstructor;
@@ -87,6 +88,7 @@ public class ScheduleGenerationController {
         return ResponseEntity.ok(generatorService.comparison(sessionId));
     }
 
+    @ScheduleWriteLock.Guarded
     @PostMapping("/{sessionId}/commit")
     public ResponseEntity<GenerationResultDTO> commit(@PathVariable String sessionId,
                                                       @RequestParam String version, Authentication authentication) {

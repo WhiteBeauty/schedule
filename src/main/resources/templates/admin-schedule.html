@@ -68,14 +68,14 @@
     <div class="card" style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; padding:14px 16px;">
         <label style="display:flex; align-items:center; gap:8px; font-size:13px; font-weight:600; cursor:pointer;">
             <input type="checkbox" id="paceRecalcToggle" style="width:auto; flex:none;" onchange="togglePaceRecalc(this.checked)">
-            Живое расписание: само пересчитывается по оставшимся часам (каждое утро, после больничных, экзаменов, отмен и генерации)
+            Живое расписание пересчитывается после зачёта часов, больничных, экзаменов, отмен и автосоставления
         </label>
         <button type="button" class="btn btn-secondary btn-sm" id="recalcPreviewBtn" onclick="runRecalcPreview()">Пересчитать по часам</button>
         <button type="button" class="btn btn-secondary btn-sm" id="paceCheckBtn" onclick="runPaceCheckNow()">Проверить темп (предложения)</button>
         <button type="button" class="btn btn-secondary btn-sm" id="rebuildReadBtn" onclick="runRebuildPreview()">Сверить «вычитано» с журналом</button>
         <span class="text-muted" style="font-size:12.5px;">
             Сравнивает план семестра с вычитанным и будущими парами. У кого часы закончились, лишние пары снимаются,
-            недостающие ставятся в освободившиеся места ближе к концу семестра. Кнопка сначала показывает предпросмотр.
+            для нерасставленных ищутся ближайшие свободные слоты в том же семестре.
         </span>
     </div>
 

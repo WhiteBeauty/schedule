@@ -1,11 +1,9 @@
 <!DOCTYPE html>
-<html xmlns:th="http://www.thymeleaf.org">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Сверка часов</title>
-    <link rel="stylesheet" href="/css/styles.css">
-    <script th:src="@{/js/toast.js}" defer></script>
+<html xmlns:th="http://www.thymeleaf.org" th:replace="~{layout/main :: page('time-sync', ~{::topbarLeft}, ~{::topbarRight}, ~{::pageContent})}">
+<body>
+<div th:fragment="topbarLeft" class="topbar-left"><h1 class="topbar-title">Сверка часов</h1></div>
+<div th:fragment="topbarRight" class="topbar-right"><a class="topbar-bell" href="/notifications" aria-label="Уведомления"><span th:replace="~{fragments/icons :: bell}"></span><span class="topbar-bell-badge" data-unread-badge hidden></span></a></div>
+<main th:fragment="pageContent" class="app-content" id="syncPage" th:data-admin="${isAdmin}" th:data-year="${defaultYear}">
     <style>
         .sync-layout {
             display: flex;
@@ -28,18 +26,15 @@
         .status-danger { background: var(--danger-bg); color: #7d160d; }
         .action-buttons { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
         #syncTable { font-size: 0.85rem; }
-        #syncTable th, #syncTable td { white-space: nowrap; }
+        #syncTable { min-width: 760px; }
+        #syncTable th, #syncTable td { white-space: normal; overflow-wrap: anywhere; }
     </style>
-</head>
-<body>
-<div th:replace="~{fragments/nav :: sidebar}"></div>
 
-<main class="main">
-    <h1 class="page-title">Сверка плановых и фактических часов</h1>
+    <div class="page-heading-actions">
+        <a class="btn btn-secondary" href="/monthly">Сверка за неделю и месяц</a>
+    </div>
     <p class="text-muted" style="margin-bottom: 1.5rem;">
-        При постановке пар в расписание часы вычитаются из плановых на неделю и месяц.
-        Цель распределения — <strong>разница = 0</strong> (план полностью закрыт расписанием).
-        Год: план vs вычитанные (проведённые) часы.
+        За неделю и месяц показана средняя нагрузка по расписанию. За год сравниваются план тарификации и фактически вычитанные часы.
     </p>
 
     <div class="sync-layout">
@@ -72,8 +67,8 @@
                 <button class="btn btn-sm btn-secondary" onclick="loadData()">Обновить</button>
             </div>
         </div>
-        <div style="overflow-x: auto;">
-            <table id="syncTable">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Таблица сверки часов">
+            <table id="syncTable" class="data-table">
                 <thead>
                 <tr>
                     <th>Дисциплина</th>
@@ -88,7 +83,7 @@
                     <th>Вычитано</th>
                     <th>Δ год</th>
                     <th>Статус</th>
-                    <th>Действия</th>
+                    <th th:if="${isAdmin}">Действия</th>
                 </tr>
                 </thead>
                 <tbody id="syncBody"></tbody>
@@ -96,7 +91,7 @@
         </div>
     </div>
 
-    <div class="modal-overlay" id="correctionModal">
+    <div th:if="${isAdmin}" class="modal-overlay" id="correctionModal">
         <div class="modal">
             <div class="modal-header">
                 <h3 style="margin: 0">Корректировка вычитанных часов (год)</h3>
@@ -128,15 +123,11 @@
             </div>
         </div>
     </div>
-</main>
 
-<script th:inline="javascript">
-/*<![CDATA[*/
-window.defaultYear = /*[[${defaultYear}]]*/ 2026;
-/*]]>*/
-</script>
 <script>
-const defaultYear = window.defaultYear || new Date().getFullYear();
+const syncPage = document.getElementById('syncPage');
+const defaultYear = Number(syncPage.dataset.year);
+const mayCorrect = syncPage.dataset.admin === 'true';
 let currentLoadId = null;
 
 document.addEventListener('DOMContentLoaded', loadData);
@@ -160,13 +151,9 @@ function statusFor(weekDiff, monthDiff) {
     return { text: 'Нужно распределить', cls: 'status-danger' };
 }
 
-function escapeJsAttr(s) {
-    return String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
 function loadData() {
     fetch('/api/loads/reconciliation?year=' + encodeURIComponent(defaultYear))
-        .then(r => r.json())
+        .then(r => { if (!r.ok) throw Error(); return r.json(); })
         .then(data => {
             const tbody = document.getElementById('syncBody');
             tbody.innerHTML = '';
@@ -180,30 +167,44 @@ function loadData() {
 
                 const st = statusFor(row.weekDiff, row.monthDiff);
                 const tr = document.createElement('tr');
-                tr.innerHTML =
-                    '<td>' + row.disciplineName + '</td>' +
-                    '<td>' + row.groupName + '</td>' +
-                    '<td>' + row.hoursPerWeek + '</td>' +
-                    '<td>' + row.scheduledHoursPerWeek + '</td>' +
-                    '<td class="' + diffClass(row.weekDiff) + '">' + formatDiff(row.weekDiff) + '</td>' +
-                    '<td>' + row.plannedHoursPerMonth + '</td>' +
-                    '<td>' + row.scheduledHoursPerMonth + '</td>' +
-                    '<td class="' + diffClass(row.monthDiff) + '">' + formatDiff(row.monthDiff) + '</td>' +
-                    '<td>' + row.plannedHours + '</td>' +
-                    '<td>' + row.readHours + '</td>' +
-                    '<td class="' + diffClass(row.yearDiff) + '">' + formatDiff(row.yearDiff) + '</td>' +
-                    '<td><span class="status-badge ' + st.cls + '">' + st.text + '</span></td>' +
-                    '<td><div class="action-buttons">' +
-                    '<button class="btn btn-sm btn-secondary" onclick="openCorrection(' + row.loadId + ', \'' + escapeJsAttr(row.disciplineName) + '\', \'' + escapeJsAttr(row.groupName) + '\', ' + row.plannedHours + ', ' + row.readHours + ')">Корректировать</button>' +
-                    '</div></td>';
+                for (const value of [row.disciplineName, row.groupName, row.hoursPerWeek, row.scheduledHoursPerWeek]) tr.insertCell().textContent = value;
+                const addDiff = value => {
+                    const cell = tr.insertCell();
+                    cell.className = diffClass(value);
+                    cell.textContent = formatDiff(value);
+                };
+                addDiff(row.weekDiff);
+                tr.insertCell().textContent = row.plannedHoursPerMonth;
+                tr.insertCell().textContent = row.scheduledHoursPerMonth;
+                addDiff(row.monthDiff);
+                tr.insertCell().textContent = row.plannedHours;
+                tr.insertCell().textContent = row.readHours;
+                addDiff(row.yearDiff);
+                const badge = document.createElement('span');
+                badge.className = 'status-badge ' + st.cls;
+                badge.textContent = st.text;
+                tr.insertCell().append(badge);
+                if (mayCorrect) {
+                    const edit = document.createElement('button');
+                    edit.type = 'button';
+                    edit.className = 'btn btn-sm btn-secondary';
+                    edit.textContent = 'Корректировать';
+                    edit.onclick = () => openCorrection(row.loadId, row.disciplineName, row.groupName, row.plannedHours, row.readHours);
+                    tr.insertCell().append(edit);
+                }
                 tbody.appendChild(tr);
             });
 
+            if (!data.length) {
+                const cell = tbody.insertRow().insertCell();
+                cell.colSpan = mayCorrect ? 13 : 12;
+                cell.textContent = 'В этом учебном году нагрузка ещё не назначена.';
+            }
             document.getElementById('totalDisciplines').textContent = data.length;
             document.getElementById('weekBalanced').textContent = weekOk + ' / ' + data.length;
             document.getElementById('monthBalanced').textContent = monthOk + ' / ' + data.length;
             document.getElementById('totalDiscrepancies').textContent = discrepancies;
-        });
+        }).catch(() => showToast('Не удалось загрузить сверку часов', 'danger'));
 }
 
 function openCorrection(id, discipline, group, planned, currentRead) {
@@ -230,11 +231,13 @@ function saveCorrection() {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({readHours: newRead})
-    }).then(() => {
+    }).then(response => {
+        if (!response.ok) throw Error();
         closeCorrection();
         loadData();
-    });
+    }).catch(() => showToast('Не удалось сохранить часы', 'danger'));
 }
 </script>
+</main>
 </body>
 </html>

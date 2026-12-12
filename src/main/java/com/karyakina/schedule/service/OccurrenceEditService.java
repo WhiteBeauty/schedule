@@ -32,7 +32,11 @@ public class OccurrenceEditService {
     private final ScheduleWriteLock lock;
     private final NotificationService notifications;
 
-    public record Move(Long scheduleId, LocalDate from, LocalDate to, LocalTime start, String room, Long swapId) {}
+    public record Move(Long scheduleId, LocalDate from, LocalDate to, LocalTime start, String room, Long swapId, String reason) {
+        public Move(Long scheduleId, LocalDate from, LocalDate to, LocalTime start, String room, Long swapId) {
+            this(scheduleId, from, to, start, room, swapId, null);
+        }
+    }
     public record Slot(Long id, LocalDate date, LocalTime start, LocalTime end, String room, Long groupId,
                        String group, Long teacherId, String teacher, String discipline, String status) {
         static Slot of(MonthLessonDto l) {
@@ -188,6 +192,9 @@ public class OccurrenceEditService {
         lock.holdUntilCommit();
         Preview preview = preview(move);
         if (!preview.version().equals(expectedVersion)) throw new IllegalStateException("Расписание изменилось. Откройте сравнение ещё раз");
+        String reason = move.reason() == null || move.reason().isBlank()
+                ? (move.swapId() == null ? "Корректировка расписания диспетчером" : "Обмен занятиями по решению диспетчера") : move.reason().strip();
+        if (reason.length() > 240) throw new IllegalArgumentException("Причина должна быть не длиннее 240 символов");
         Set<Long> loads = new HashSet<>();
         for (Change change : preview.changes()) {
             Slot old = change.before(), next = change.after();
@@ -197,16 +204,17 @@ public class OccurrenceEditService {
             if (old.date().equals(next.date()) && old.start().equals(next.start())) {
                 instance.setClassroomOverride(next.room());
             } else {
-                journal.cancelInstance(instance.getId(), "Перенесено на " + next.date() + " " + next.start(), author);
+                journal.cancelInstance(instance.getId(), "Перенесено на " + next.date() + " " + next.start() + ". Причина — " + reason, author);
                 schedules.save(source.toBuilder().id(null).dayOfWeek(next.date().getDayOfWeek()).classroom(next.room())
                         .startTime(next.start()).endTime(next.end()).semester(AcademicYearUtil.semesterOfDate(next.date()))
                         .academicWeek(AcademicYearUtil.academicWeek(next.date(), source.getAcademicYear()))
-                        .activeFromWeek(null).activeUntilWeek(null).rescheduledFromDate(old.date()).rescheduledReason("Решение диспетчера").build());
+                        .activeFromWeek(null).activeUntilWeek(null).rescheduledFromDate(old.date()).rescheduledReason(reason).build());
                 loads.add(source.getTeacherLoad().getId());
             }
             notifications.notifyTeacher(instance.getActualTeacher(), Notification.Type.SCHEDULE_CHANGED,
-                    "Перенос занятия", old.discipline() + " · " + old.group() + " · " + next.date() + " " + next.start()
-                            + " · ауд. " + next.room(), null);
+                    "Изменение занятия", old.discipline() + " · " + old.group() + ". Было " + old.date() + " " + old.start()
+                            + ", ауд. " + old.room() + ". Стало " + next.date() + " " + next.start()
+                            + ", ауд. " + next.room() + ". Причина — " + reason, null, "/schedule", false);
         }
         loads.forEach(monthly::recalculateHoursForLoad);
         return preview;

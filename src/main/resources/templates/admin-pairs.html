@@ -110,6 +110,7 @@
                 <label style="display:block;margin-bottom:0.5rem;font-weight:600">Неделя (от 1 сентября: осень 1–18, весна ~20–44; пустое = каждая)</label>
                 <input type="number" id="editAcademicWeek" min="1" max="44">
             </div>
+            <label>Причина изменения <input id="editReason" maxlength="240" required></label>
         </div>
         <div class="modal-footer">
             <button class="btn btn-outline" onclick="closeEditPairModal()">Отмена</button>
@@ -535,6 +536,7 @@ function autoDeduct() {
 
 function openEditPairModal(id, teacherName, disciplineName, groupName, dayOfWeek, startTime, endTime, classroom, academicWeek) {
     editingPairId = id;
+    document.getElementById('editReason').value = '';
     document.getElementById('editTeacherName').value = teacherName;
     document.getElementById('editDisciplineName').value = disciplineName;
     document.getElementById('editGroupName').value = groupName;
@@ -554,6 +556,8 @@ function closeEditPairModal() {
 async function saveEditPair() {
     if (!editingPairId) return;
 
+    const reason = document.getElementById('editReason').value.trim();
+    if (!reason) { showToast('Укажите причину изменения', 'danger'); return; }
     const dayOfWeek = document.getElementById('editDayOfWeek').value;
     const startTime = document.getElementById('editStartTime').value;
     const endTime = document.getElementById('editEndTime').value;
@@ -570,7 +574,7 @@ async function saveEditPair() {
         startTime,
         endTime,
         classroom,
-        academicWeek: academicWeek ? parseInt(academicWeek) : null
+        reason, academicWeek: academicWeek ? parseInt(academicWeek) : null
     };
 
     const url = '/api/pairs/' + editingPairId;

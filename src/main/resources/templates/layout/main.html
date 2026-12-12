@@ -6,10 +6,11 @@
     <title>Учёт нагрузки</title>
     <link rel="stylesheet" th:href="@{/css/app.css}">
     <script th:src="@{/js/toast.js}" defer></script>
+    <script src="/js/notification-badge.js" defer></script>
 </head>
 <body>
 <div class="app-shell">
-    <aside class="sidebar">
+    <aside class="sidebar" id="mainNavigation" aria-label="Навигация">
         <div class="sidebar-brand">
             <div class="sidebar-brand-mark">Р</div>
             <div>
@@ -20,22 +21,24 @@
 
         <ul class="sidebar-nav">
             <li><a class="sidebar-link" th:classappend="${activeNav == 'dashboard'} ? ' active' : ''" th:href="@{/dashboard}">
-                <span th:replace="~{fragments/icons :: grid}"></span>Дашборд</a></li>
+                <span th:replace="~{fragments/icons :: grid}"></span><span th:text="${isAdmin ? 'Дашборд' : 'Мой кабинет'}"></span></a></li>
             <li><a class="sidebar-link" th:classappend="${activeNav == 'schedule'} ? ' active' : ''" th:href="@{/schedule}">
                 <span th:replace="~{fragments/icons :: calendar}"></span>Расписание</a></li>
             <li><a class="sidebar-link" th:classappend="${activeNav == 'schedule-month'} ? ' active' : ''" th:href="@{/schedule/month}">
                 <span th:replace="~{fragments/icons :: calendar-month}"></span>Расписание на месяц</a></li>
             <li><a class="sidebar-link" th:classappend="${activeNav == 'teacher-load'} ? ' active' : ''" th:href="@{/teacher-load}">
-                <span th:replace="~{fragments/icons :: users}"></span>Нагрузка</a></li>
-            <li><a class="sidebar-link" th:classappend="${activeNav == 'import'} ? ' active' : ''" th:href="@{/import}">
+                <span th:replace="~{fragments/icons :: users}"></span><span th:text="${isAdmin ? 'Нагрузка' : 'Моя нагрузка'}"></span></a></li>
+            <li th:if="${isAdmin}"><a class="sidebar-link" th:classappend="${activeNav == 'import'} ? ' active' : ''" th:href="@{/import}">
                 <span th:replace="~{fragments/icons :: upload}"></span>Импорт</a></li>
-            <li><a class="sidebar-link" th:classappend="${activeNav == 'reports'} ? ' active' : ''" th:href="@{/reports}">
+            <li th:if="${isAdmin}"><a class="sidebar-link" th:classappend="${activeNav == 'reports'} ? ' active' : ''" th:href="@{/reports}">
                 <span th:replace="~{fragments/icons :: bar-chart}"></span>Отчёты</a></li>
 
+            <li th:unless="${isAdmin}"><a class="sidebar-link" th:classappend="${activeNav == 'curatorship'} ? ' active'" th:href="@{/curatorship}"><span th:replace="~{fragments/icons :: users}"></span>Кураторство</a></li>
+            <li th:unless="${isAdmin}"><a class="sidebar-link" th:classappend="${activeNav == 'time-sync'} ? ' active'" th:href="@{/time-sync}"><span th:replace="~{fragments/icons :: check-circle}"></span>Сверка часов</a></li>
             <li class="sidebar-divider"></li>
 
             <li><a class="sidebar-link" th:classappend="${activeNav == 'notifications'} ? ' active' : ''" th:href="@{/notifications}">
-                <span th:replace="~{fragments/icons :: bell}"></span>Уведомления</a></li>
+                <span th:replace="~{fragments/icons :: bell}"></span>Уведомления <span data-unread-badge class="nav-unread" hidden></span></a></li>
             <li><a class="sidebar-link" th:classappend="${activeNav == 'settings'} ? ' active' : ''" th:href="@{/settings}">
                 <span th:replace="~{fragments/icons :: settings}"></span>Настройки</a></li>
         </ul>
@@ -54,7 +57,10 @@
 
     <div class="app-main">
         <header class="topbar">
-            <div th:replace="${topbarLeft}"></div>
+            <div class="topbar-leading">
+                <button type="button" class="btn btn-secondary mobile-nav-toggle" id="navToggle" aria-expanded="false" aria-controls="mainNavigation">Меню</button>
+                <div th:replace="${topbarLeft}"></div>
+            </div>
             <div th:replace="${topbarRight}"></div>
         </header>
         <div class="password-banner" th:if="${mustChangePassword}">
@@ -63,5 +69,31 @@
         <main th:replace="${content}"></main>
     </div>
 </div>
+<script>
+(() => {
+    const menu = document.getElementById('mainNavigation');
+    const toggle = document.getElementById('navToggle');
+    const mobile = matchMedia('(max-width: 720px)');
+    function setOpen(open) {
+        toggle.setAttribute('aria-expanded', String(open));
+        menu.classList.toggle('is-open', open);
+    }
+    toggle.addEventListener('click', () => {
+        const open = toggle.getAttribute('aria-expanded') !== 'true';
+        setOpen(open);
+        if (open) menu.querySelector('.sidebar-link').focus();
+    });
+    document.addEventListener('click', event => {
+        if (!menu.contains(event.target) && !toggle.contains(event.target)) setOpen(false);
+    });
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && menu.classList.contains('is-open')) {
+            setOpen(false);
+            toggle.focus();
+        }
+    });
+    mobile.addEventListener('change', () => setOpen(false));
+})();
+</script>
 </body>
 </html>

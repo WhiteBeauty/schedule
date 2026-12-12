@@ -14,6 +14,8 @@ public interface SickLeaveRepository extends JpaRepository<SickLeave, Long> {
 
     List<SickLeave> findByTeacherId(Long teacherId);
 
+    List<SickLeave> findByStartDateLessThanEqualAndEndDateGreaterThanEqual(LocalDate end, LocalDate start);
+
     List<SickLeave> findByTeacherIdAndAcademicYear(Long teacherId, Integer academicYear);
 
     @Query("SELECT s FROM SickLeave s WHERE s.teacher.id = :teacherId " +

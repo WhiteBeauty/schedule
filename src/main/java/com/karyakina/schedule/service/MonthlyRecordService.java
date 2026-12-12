@@ -147,7 +147,7 @@ public class MonthlyRecordService {
 
         int academicYearStart = load.getAcademicYear();
         for (int month = 1; month <= 12; month++) {
-            int calendarYear = month >= 9 ? academicYearStart : academicYearStart + 1;
+            int calendarYear = AcademicYearUtil.monthOf(academicYearStart, month).getYear();
             MonthlyRecord rec = byMonth.get(month);
             if (rec != null) {
                 rec.setHours(plannedHoursInMonth(schedulesForLoad, skipped, calendarYear, month, academicYearStart));

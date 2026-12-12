@@ -33,13 +33,13 @@ public class ScheduleChangeNotifier {
                 message, null, SCHEDULE_LINK, false);
     }
 
-    public void pairUpdated(Schedule before, Schedule after, String adminName) {
+    public void pairUpdated(Schedule before, Schedule after, String adminName, String reason) {
         TeacherLoad load = after.getTeacherLoad();
         Teacher teacher = load.getTeacher();
 
         boolean timeChanged = !before.getDayOfWeek().equals(after.getDayOfWeek())
                 || !before.getStartTime().equals(after.getStartTime())
-                || !before.getEndTime().equals(after.getEndTime());
+                || !before.getEndTime().equals(after.getEndTime()) || !java.util.Objects.equals(before.getAcademicWeek(), after.getAcademicWeek());
         boolean roomChanged = !safeEquals(before.getClassroom(), after.getClassroom());
 
         if (!timeChanged && !roomChanged) return;
@@ -50,6 +50,11 @@ public class ScheduleChangeNotifier {
                 dayLabel(before.getDayOfWeek()), timeLabel(before), before.getClassroom(),
                 dayLabel(after.getDayOfWeek()), timeLabel(after), after.getClassroom());
 
+        if (!java.util.Objects.equals(before.getAcademicWeek(), after.getAcademicWeek())) {
+            message += " Неделя: " + (before.getAcademicWeek() == null ? "каждая" : before.getAcademicWeek())
+                    + " → " + (after.getAcademicWeek() == null ? "каждая" : after.getAcademicWeek()) + ".";
+        }
+        message += " Причина — " + (reason == null || reason.isBlank() ? "Корректировка расписания диспетчером" : reason.strip());
         boolean critical = isWithin24Hours(before);
 
         notificationService.notifyTeacher(teacher, Notification.Type.SCHEDULE_CHANGED,

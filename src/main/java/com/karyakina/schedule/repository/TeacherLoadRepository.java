@@ -18,6 +18,12 @@ public interface TeacherLoadRepository extends JpaRepository<TeacherLoad, Long> 
     @EntityGraph(attributePaths = {"teacher", "group", "discipline"})
     List<TeacherLoad> findByTarificationId(Long tarificationId);
 
+    @Query("select distinct l.academicYear from TeacherLoad l")
+    List<Integer> findAcademicYears();
+
+    @Query("select distinct l.academicYear from TeacherLoad l where l.teacher.id = :teacherId")
+    List<Integer> findAcademicYearsForTeacher(@org.springframework.data.repository.query.Param("teacherId") Long teacherId);
+
     long countByTarificationId(Long tarificationId);
 
     List<TeacherLoad> findByTarificationIsNull();

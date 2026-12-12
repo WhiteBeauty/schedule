@@ -213,15 +213,20 @@ function buildUrl() {
     return url;
 }
 
+let monthRequest = 0;
 function loadMonth() {
+    const request = ++monthRequest;
     document.getElementById('monthTitle').textContent = MONTH_NAMES[calendarMonth - 1] + ' ' + calendarYear;
     fetch(buildUrl())
-        .then(r => r.ok ? r.json() : {lessons: [], events: []})
+        .then(r => { if (!r.ok) throw Error(); return r.json(); })
         .then(data => {
+            if (request !== monthRequest) return;
             renderCalendar(data.lessons || [], data.events || []);
             renderSubstitutions(data.lessons || []);
         })
         .catch(() => {
+            if (request !== monthRequest) return;
+            document.getElementById('substitutionsBody').replaceChildren();
             document.getElementById('calendarBody').innerHTML = '<tr><td colspan="7" class="text-danger">Не удалось загрузить расписание</td></tr>';
         });
 }

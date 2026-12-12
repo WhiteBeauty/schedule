@@ -242,6 +242,22 @@
         }
     }
 
+    async function discardDraft() {
+        const id = state.sessionId;
+        if (!id || state.committing || !confirm('Удалить этот неопубликованный черновик?')) return;
+        const button = document.getElementById('genDiscardBtn');
+        button.disabled = true;
+        try {
+            const res = await fetch(API + '/' + encodeURIComponent(id) + '/draft', {method:'DELETE'});
+            if (!res.ok) throw Error(res.status === 409 ? 'Этот черновик уже опубликован' : 'Не удалось удалить черновик');
+            if (id === state.sessionId) {
+                state.sessionId = null; state.reviewVersion = null; state.bothMode = false; state.semesterQueue = [];
+                hideResult();
+            }
+            showToast('Черновик удалён', 'success');
+        } catch (error) { showToast(error.message, 'danger'); } finally { button.disabled = false; }
+    }
+
     function hideResult() {
         const card = document.getElementById('genResultCard');
         if (card) {
@@ -563,6 +579,8 @@
         commitBtn.disabled = blocking || result.persisted || (result.successSchedule || []).length === 0;
         commitBtn.textContent = result.persisted ? 'Сохранено' : 'Сохранить в расписание';
 
+        document.getElementById('genDiscardBtn').hidden = !!result.persisted || !result.sessionId;
+        document.getElementById('draftLifetime').hidden = !!result.persisted;
         showComparison(result, commitBtn, blocking);
         if (showConfirmBanner && !blocking) {
             card.scrollIntoView({behavior: 'smooth', block: 'start'});
@@ -750,6 +768,8 @@
         const semesterSelect = document.getElementById('genSemesterSelect');
         const params = new URLSearchParams();
         if (tarificationSelect && tarificationSelect.value) params.set('tarificationId', tarificationSelect.value);
+        const year = document.getElementById('yearSelect');
+        if (year) params.set('academicYear', year.value);
         params.set('semester', semesterSelect && semesterSelect.value === '2' ? '2' : '1');
         try {
             const res = await fetch('/api/teacher-availability?' + params.toString());
@@ -864,7 +884,8 @@
         const capCell = document.createElement('td');
         const need = row.weeklyPairs;
         capCell.className = 'gen-avail-cap' + (need != null && need > row.slotsPerWeek ? ' is-over' : '');
-        capCell.textContent = (need == null ? '—' : '≈' + need) + ' из ' + row.slotsPerWeek;
+        capCell.textContent = '≈' + (need || 0) + ' из ' + row.slotsPerWeek + ' пар в неделю'
+            + (row.blockHours ? ' · блоками ' + row.blockHours + ' ч' : '');
         capCell.title = 'Нужно пар в неделю по плану семестра из доступных преподавателю слотов';
         tr.appendChild(capCell);
 
@@ -954,12 +975,13 @@
         bind('genIssueSkipBtn', skip);
         bind('genIssueCloseBtn', closeModal);
         bind('genHideBtn', hideResult);
+        bind('genDiscardBtn', discardDraft);
         bind('genDraftBtn', openDraft);
         bind('sickSubmitBtn', submitSickLeave);
         refreshDraftButton();
         showRunningAfterSave();
         const yearSelect = document.getElementById('yearSelect');
-        if (yearSelect) yearSelect.addEventListener('change', refreshDraftButton);
+        if (yearSelect) yearSelect.addEventListener('change', () => { refreshDraftButton(); loadAvailability(); });
         loadTeachers();
         rememberAvailOpen();
         loadTarifications().then(loadAvailability);

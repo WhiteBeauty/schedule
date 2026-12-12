@@ -47,17 +47,29 @@
     async function upcoming(box) {
         const result = await request('/api/desk/next');
         const content = box.querySelector('[data-content]');
+        const title = box.querySelector('h2');
+        const dateLabel = value => value.split('-').reverse().join('.');
+        if (result.block) {
+            const b = result.block;
+            title.textContent = result.phase === 'CURRENT_BLOCK' ? 'Сейчас по плану' : 'Ближайшее занятие';
+            const range = dateLabel(b.startDate) + (b.startDate === b.endDate ? '' : ' – ' + dateLabel(b.endDate));
+            content.replaceChildren(element('strong', b.disciplineName || b.typeLabel), element('p', b.groupName + ' · ' + range),
+                element('span', 'Блок без указанного времени звонка'));
+            setTimeout(() => start(upcoming, box), 60000);
+            return;
+        }
         if (!result.lesson) {
-            content.textContent = 'В расписании пока нет предстоящих занятий';
+            title.textContent = 'Следующая пара';
+            content.textContent = 'В календаре нет предстоящих пар с назначенным временем.';
             setTimeout(() => start(upcoming, box), 60000);
             return;
         }
         const l = result.lesson;
         const current = result.phase === 'CURRENT';
-        box.querySelector('h2').textContent = current ? 'Сейчас идёт пара' : 'Следующая пара';
+        title.textContent = current ? 'Сейчас идёт пара' : 'Следующая пара';
         const timer = element('span');
-        content.replaceChildren(element('strong', l.disciplineName), element('p', l.date + ' · ' + l.startTime.slice(0, 5)
-            + '–' + l.endTime.slice(0, 5) + ' · ' + l.groupName + ' · ауд. ' + l.classroom), timer);
+        content.replaceChildren(element('strong', l.disciplineName), element('p', dateLabel(l.date) + ' · ' + l.startTime.slice(0, 5)
+            + '–' + l.endTime.slice(0, 5) + ' · ' + l.groupName + ' · ' + l.roomLabel), timer);
         const end = Date.now() + result.seconds * 1000;
         const refresh = Date.now() + 60000;
         function tick() {

@@ -85,9 +85,12 @@ public class NotificationService {
     }
 
     @Transactional
-    public Notification markRead(Long id) {
+    public Notification markRead(Long id, com.karyakina.schedule.domain.User viewer) {
         Notification n = notificationRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Уведомление не найдено: " + id));
+        boolean allowed = viewer.getRole() == com.karyakina.schedule.domain.User.Role.ADMIN ? Boolean.TRUE.equals(n.getForAdmins())
+                : viewer.getTeacher() != null && n.getRecipientTeacher() != null && viewer.getTeacher().getId().equals(n.getRecipientTeacher().getId());
+        if (!allowed) throw new IllegalArgumentException("Уведомление не найдено");
         n.setIsRead(true);
         return notificationRepository.save(n);
     }

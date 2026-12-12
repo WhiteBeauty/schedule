@@ -26,10 +26,10 @@ public class TeacherAvailabilityController {
 
     @GetMapping
     public ResponseEntity<?> list(@RequestParam(required = false) Long tarificationId,
-                                  @RequestParam(required = false) Integer semester,
+                                  @RequestParam(required = false) Integer semester, @RequestParam(required = false) Integer academicYear,
                                   Authentication auth) {
         if (!isAdmin(auth)) return ResponseEntity.status(403).build();
-        return ResponseEntity.ok(service.list(tarificationId, semester));
+        return ResponseEntity.ok(service.list(tarificationId, semester, academicYear));
     }
 
     @PutMapping("/{teacherId}")

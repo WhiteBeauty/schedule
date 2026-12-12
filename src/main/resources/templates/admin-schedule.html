@@ -67,7 +67,7 @@
 
     <div class="card" style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; padding:14px 16px;">
         <label style="display:flex; align-items:center; gap:8px; font-size:13px; font-weight:600; cursor:pointer;">
-            <input type="checkbox" id="paceRecalcToggle" onchange="togglePaceRecalc(this.checked)">
+            <input type="checkbox" id="paceRecalcToggle" style="width:auto; flex:none;" onchange="togglePaceRecalc(this.checked)">
             Живое расписание: само пересчитывается по оставшимся часам (каждое утро, после больничных, экзаменов, отмен и генерации)
         </label>
         <button type="button" class="btn btn-secondary btn-sm" id="recalcPreviewBtn" onclick="runRecalcPreview()">Пересчитать по часам</button>
@@ -101,8 +101,7 @@
             </div>
             <div class="modal-body">
                 <p class="text-muted" style="font-size:0.85rem; margin-top:0;">
-                    Excel-файл в печатной форме: "УТВЕРЖДАЮ" в шапке, дни и пары по строкам,
-                    группы по столбцам — отдельный лист на каждую календарную неделю месяца.
+                    В Excel группы идут по столбцам, кабинет указан рядом с предметом. Для длинного списка групп неделя разбивается на несколько листов.
                 </p>
                 <label style="display:block; margin-bottom:0.75rem;">
                     Учебный год
@@ -169,6 +168,7 @@
                             th:selected="${y == year}"></option>
                 </select>
             </label>
+            <label>Период <select id="progressSemester" onchange="loadSchedule()"><option value="">Весь год</option><option value="1">Первый семестр</option><option value="2">Второй семестр</option></select></label>
             <button class="btn btn-sm btn-secondary" onclick="loadSchedule()">Обновить</button>
             <button class="btn btn-sm btn-secondary" onclick="exportCsv()">Экспорт CSV</button>
             <button class="btn btn-sm btn-danger" onclick="deleteSelected()" id="deleteSelectedBtn" style="display:none;">Удалить выбранные (<span id="selectedCount">0</span>)</button>
@@ -207,15 +207,26 @@
     </div>
 
     <style>
-        .load-table th, .load-table td { padding: 9px 8px; }
-        .load-table th { white-space: normal; }
+        .load-table { table-layout: fixed; min-width: 800px; }
+        .load-table th, .load-table td { padding: 9px 6px; white-space: normal; overflow-wrap: anywhere; }
+        .load-table th { text-transform: none; letter-spacing: 0; overflow-wrap: normal; }
+        .load-table th:nth-child(2) { width: 12.5%; }
+        .load-table th:nth-child(3) { width: 18%; }
+        .load-table th:nth-child(4) { width: 13%; }
+        .load-table th:nth-child(5) { width: 5.5%; }
+        .load-table th:nth-child(6) { width: 8%; }
+        .load-table th:nth-child(7) { width: 8.5%; }
+        .load-table th:nth-child(8) { width: 7%; }
+        .load-table th:nth-child(9) { width: 11%; }
+        .load-table th:nth-child(10) { width: 13.5%; }
         .load-table td { vertical-align: middle; }
-        .load-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-        .load-table .badge { white-space: nowrap; }
+        .load-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+        .load-table td.num { white-space: nowrap; }
+        .load-table .badge { display: inline-block; white-space: normal; }
         .load-table .group-sub { display: block; font-size: 11.5px; color: var(--color-text-muted); }
-        .load-table .row-actions { white-space: nowrap; display: flex; gap: 4px; }
-        .load-table .row-actions .btn { padding: 4px 9px; font-size: 12px; }
-        .load-progress { position: relative; width: 72px; height: 6px; margin: 6px 0 0 auto; border-radius: 999px; background: var(--color-border-light); }
+        .load-table .row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+        .load-table .row-actions .btn { padding: 4px 4px; font-size: 11px; max-width: 100%; }
+        .load-progress { position: relative; width: min(72px, 100%); height: 6px; margin: 6px 0 0 auto; border-radius: 999px; background: var(--color-border-light); }
         .load-progress-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: var(--color-text-faint); }
         .load-progress-fill.success { background: var(--color-success-text); }
         .load-progress-fill.warning { background: var(--color-warning-text); }
@@ -225,22 +236,20 @@
     </style>
     <div class="card">
         <p class="text-muted" style="font-size:12.5px; margin:0 0 10px;">
-            «По графику» — сколько часов к этому моменту должно быть вычитано по расписанию (прошедшие пары без отменённых
-            и отданных на замену). Статус сравнивает с ним вычитанное, а не долю годового плана. Чёрная риска на полоске —
-            где по графику должны быть сейчас.
+            «По графику» показывает, сколько часов должно было пройти к сегодняшней дате. «Вычитано» показывает зачтённые часы. Для будущих занятий указана дата начала, для практики без дат — состояние блока.
         </p>
-        <div class="table-scroll">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Нагрузка по преподавателям">
         <table id="scheduleTable" class="data-table load-table">
             <thead>
             <tr>
-                <th style="width:40px"><input type="checkbox" id="selectAll" onchange="toggleSelectAll()" aria-label="Выбрать все"></th>
+                <th style="width:30px"><input type="checkbox" id="selectAll" onchange="toggleSelectAll()" aria-label="Выбрать все"></th>
                 <th>Преподаватель</th>
                 <th>Дисциплина</th>
-                <th>Группа (специальность, курс)</th>
+                <th>Группа</th>
                 <th class="num">План, ч</th>
                 <th class="num">По графику, ч</th>
                 <th class="num">Вычитано, ч</th>
-                <th class="num">Осталось</th>
+                <th class="num">Остаток, ч</th>
                 <th>Статус</th>
                 <th>Действия</th>
             </tr>
@@ -1058,31 +1067,42 @@ const PROGRESS_STYLE = {
 };
 
 const PROGRESS_HINT = {
-    DONE: 'Годовой план вычитан',
+    DONE: 'План выбранного периода выполнен',
     ON_TRACK: 'Вычитано столько, сколько стояло в расписании к этому моменту',
     AHEAD: 'Вычитано больше, чем стояло пар в расписании — проверьте ручные правки «вычитано»',
     LAG: 'Вычитано меньше, чем стояло пар в расписании к этому моменту',
     BIG_LAG: 'Вычитано заметно меньше, чем стояло пар в расписании к этому моменту',
     NOT_SCHEDULED: 'В этом семестре по плану есть часы, но в расписании пар нет',
-    NO_PLAN: 'По тарификации часов нет, но в расписании есть пары или вычитанные часы',
+    NO_PLAN: 'В тарификации на выбранный период указано 0 часов',
     PRACTICE: 'Практику, ГИА, ВКР и вождение ставят вручную блоками',
-    LATER: 'Часы этой нагрузки начинаются в другом семестре',
+    LATER: 'В календаре есть занятия. К текущей дате ещё нет часов по графику',
     OVERLOAD: 'Часы за замены сверх плана'
 };
 
+let progressRequest = 0;
 function loadSchedule() {
+    const request = ++progressRequest;
+    const term = document.getElementById("progressSemester").value;
     const year = document.getElementById('yearSelect').value;
     refreshVacancyCount();
     Promise.all([
-        fetch(`/api/schedule?year=${year}`).then(r => r.json()),
-        fetch(`/api/schedule/progress?year=${year}`).then(r => r.ok ? r.json() : {}).catch(() => ({}))
+        fetch(`/api/schedule?year=${year}`).then(r => { if (!r.ok) throw Error('Не удалось загрузить нагрузки'); return r.json(); }),
+        fetch('/api/schedule/progress?' + new URLSearchParams(term ? {year,semester:term} : {year})).then(r => {
+            if (!r.ok) throw Error('Не удалось загрузить сверку часов');
+            return r.json();
+        })
     ]).then(([data, progress]) => {
-        scheduleData = data;
+        if (request !== progressRequest) return;
+        scheduleData = term ? data.filter(l => (progress[l.id]?.plannedHours || progress[l.id]?.readHours) > 0) : data;
         progressByLoad = progress || {};
         selectedIds.clear();
         updateSelectedCount();
         filterTable();
-        updateStats(data);
+        updateStats(scheduleData.map(l => ({...l, plannedHours:progress[l.id]?.plannedHours, readHours:progress[l.id]?.readHours})));
+    }).catch(error => {
+        if (request !== progressRequest) return;
+        scheduleData = []; progressByLoad = {}; renderTable([]); updateStats([]);
+        showToast(error.message || 'Не удалось загрузить данные', 'danger');
     });
 }
 
@@ -1091,13 +1111,15 @@ function renderTable(data) {
     tbody.innerHTML = '';
 
     data.forEach(load => {
-        const remaining = load.plannedHours - load.readHours;
-        const completion = load.plannedHours > 0 ? (load.readHours * 100 / load.plannedHours) : 0;
         const progress = progressByLoad[load.id];
+        const planned = progress?.plannedHours ?? load.plannedHours;
+        const read = progress?.readHours ?? load.readHours;
+        const remaining = planned - read;
+        const completion = planned > 0 ? read * 100 / planned : 0;
         const style = progress ? (PROGRESS_STYLE[progress.status] || ['badge-neutral', '']) : ['badge-neutral', ''];
         const status = progress ? progress.label : '—';
         const expected = progress ? progress.expectedHours : null;
-        const expectedPct = expected != null && load.plannedHours > 0 ? Math.min(100, expected * 100 / load.plannedHours) : null;
+        const expectedPct = expected != null && planned > 0 ? Math.min(100, expected * 100 / planned) : null;
 
         const groupName = escapeHtml(load.group?.name || '-');
         const parts = [load.group?.specialty, load.group?.course ? `${load.group.course}-й курс` : null].filter(Boolean);
@@ -1114,10 +1136,10 @@ function renderTable(data) {
             <td>${teacherDisplay}</td>
             <td>${escapeHtml(load.discipline?.name || '-')} ${load.discipline?.code ? `<small class="text-muted">(${escapeHtml(load.discipline.code)})</small>` : ''}</td>
             <td>${groupDisplay}</td>
-            <td class="num" title="1 семестр: ${load.firstSemesterHours ?? 0} ч, 2 семестр: ${load.secondSemesterHours ?? 0} ч">${load.plannedHours}</td>
+            <td class="num" title="1 семестр: ${load.firstSemesterHours ?? 0} ч, 2 семестр: ${load.secondSemesterHours ?? 0} ч">${planned}</td>
             <td class="num">${expected == null ? '—' : expected}</td>
-            <td class="num">${load.readHours}
-                <div class="load-progress" title="Вычитано ${Math.round(completion)}% годового плана${expectedPct != null ? ', по графику должно быть ' + Math.round(expectedPct) + '%' : ''}">
+            <td class="num">${read}
+                <div class="load-progress" title="Вычитано ${Math.round(completion)}% плана периода${expectedPct != null ? ', по графику должно быть ' + Math.round(expectedPct) + '%' : ''}">
                     <div class="load-progress-fill ${style[1]}" style="width:${Math.min(completion, 100)}%"></div>
                     ${expectedPct != null && expectedPct > 0 ? `<div class="load-progress-mark" style="left:calc(${expectedPct}% - 1px)"></div>` : ''}
                 </div></td>

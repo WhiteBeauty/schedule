@@ -50,6 +50,7 @@ public class LessonInstance {
     @JoinColumn(name = "actual_teacher_id")
     private Teacher actualTeacher;
 
+    @Column(length = 1000)
     private String note;
     private String classroomOverride;
 

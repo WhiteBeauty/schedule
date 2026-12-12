@@ -27,6 +27,8 @@ public class TeacherLoadService {
     private final TeacherRepository teacherRepository;
     private final CuratorshipRepository curatorshipRepository;
     private final LessonInstanceService lessonInstanceService;
+    private final HoursRecalculationService recalculation;
+    private final java.time.Clock clock;
 
     public List<TeacherLoad> findByYear(Integer year) {
         return loadRepository.findByAcademicYear(year);
@@ -45,12 +47,21 @@ public class TeacherLoadService {
     public TeacherLoad updateReadHours(Long loadId, Integer newReadHours, String changedBy) {
         TeacherLoad load = loadRepository.findById(loadId)
                 .orElseThrow(() -> new NoSuchElementException("Load not found: " + loadId));
+        int previous = load.getReadHours() == null ? 0 : load.getReadHours();
         lessonInstanceService.correctReadHours(load, newReadHours == null ? 0 : newReadHours, changedBy);
+        if (newReadHours != null && newReadHours > previous) {
+            recalculation.afterHoursCredited(load.getAcademicYear(), AcademicYearUtil.semesterOfDate(LocalDate.now(clock)), List.of(loadId));
+        }
         return load;
     }
 
     public List<ProductivityDto> calculateProductivity(Integer year) {
-        List<TeacherLoad> loads = loadRepository.findByAcademicYear(year);
+        return calculateProductivity(year, null);
+    }
+
+    public List<ProductivityDto> calculateProductivity(Integer year, Long onlyTeacher) {
+        List<TeacherLoad> loads = onlyTeacher == null ? loadRepository.findByAcademicYear(year)
+                : loadRepository.findByTeacherIdAndAcademicYear(onlyTeacher, year);
         Map<Long, List<TeacherLoad>> byTeacher = loads.stream()
                 .filter(l -> l.getTeacher() != null)
                 .collect(Collectors.groupingBy(l -> l.getTeacher().getId()));
@@ -234,7 +245,7 @@ public class TeacherLoadService {
                 .map(e -> TeacherProfileDto.MonthlyHoursDto.builder().month(e.getKey()).hours(e.getValue()).build())
                 .toList();
 
-        double avgProd = calculateProductivity(year).stream()
+        double avgProd = calculateProductivity(year, teacherId).stream()
                 .filter(p -> p.getTeacherId().equals(teacherId))
                 .findFirst()
                 .map(ProductivityDto::getProductivityIndex)

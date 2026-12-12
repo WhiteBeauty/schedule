@@ -50,11 +50,11 @@ public class NotificationController {
     }
 
     @PostMapping("/{id}/read")
-    public ResponseEntity<Notification> markRead(@PathVariable Long id) {
+    public ResponseEntity<Notification> markRead(@PathVariable Long id, Authentication authentication) {
         try {
-            return ResponseEntity.ok(notificationService.markRead(id));
+            return ResponseEntity.ok(notificationService.markRead(id, userRepository.findByEmail(authentication.getName()).orElseThrow()));
         } catch (Exception e) {
-            return ResponseEntity.badRequest().build();
+            return ResponseEntity.notFound().build();
         }
     }
 

@@ -9,19 +9,26 @@
 </div>
 
 <div th:fragment="topbarRight" class="topbar-right">
-    <a th:href="@{/export/csv}" class="btn btn-sm btn-secondary" onclick="exportCsv(); return false;">Экспорт CSV</a>
+    <button type="button" class="btn btn-sm btn-secondary" onclick="exportCsv()">Экспорт CSV</button>
     <a class="topbar-bell" th:href="@{/notifications}" aria-label="Уведомления">
         <span th:replace="~{fragments/icons :: bell}"></span>
     </a>
 </div>
 
-<div th:fragment="pageContent" class="app-content">
-    <div class="mode-tabs" style="display:flex; gap:0.5rem; margin-bottom:1rem; flex-wrap:wrap;">
+<div th:fragment="pageContent" id="monthlyPage" class="app-content monthly-page" th:data-admin="${isAdmin}" th:data-month="${currentMonth}">
+    <div class="monthly-toolbar">
+        <div class="mode-tabs" role="group" aria-label="Вид сверки">
         <button class="btn btn-primary" id="tabBtnSemester" onclick="showSverkaTab('Semester')">Семестр</button>
         <button class="btn btn-outline" id="tabBtnWeek" onclick="showSverkaTab('Week')">Неделя</button>
         <button class="btn btn-outline" id="tabBtnMonth" onclick="showSverkaTab('Month')">Месяц</button>
         <button class="btn btn-outline" id="tabBtnAudit" th:if="${isAdmin}" onclick="showSverkaTab('Audit')">Проверка вставленных пар</button>
-        <button class="btn btn-outline" id="tabBtnTable" onclick="showSverkaTab('Table')">Таблица помесячного учёта</button>
+        <button class="btn btn-outline" id="tabBtnTable" onclick="showSverkaTab('Table')">Помесячный журнал</button>
+        </div>
+        <label id="reportYearField" class="report-field">Учебный год
+            <select id="yearSelect" onchange="refreshReport()">
+                <option th:each="option : ${reportYears}" th:value="${option}" th:text="|${option}/${option + 1}|" th:selected="${option == selectedYear}"></option>
+            </select>
+        </label>
     </div>
 
     <div class="card" id="tabPaneSemester">
@@ -32,15 +39,15 @@
         <p class="text-muted" style="font-size:0.85rem; margin-top:0;">
             План семестра и сколько уже вычитано. Цифры те же что на дашборде и в нагрузке.
         </p>
-        <div class="table-scroll">
-        <table id="sverkaTable">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Таблица сверки за семестр">
+        <table id="sverkaTable" class="data-table hour-table hour-table-semester">
             <thead>
             <tr>
                 <th>Преподаватель</th>
                 <th>Дисциплина</th>
                 <th>Группа</th>
                 <th>Запланировано, ч</th>
-                <th>Проведено, ч</th>
+                <th>Вычитано, ч</th>
                 <th>Осталось, ч</th>
             </tr>
             </thead>
@@ -52,18 +59,16 @@
     <div class="card" id="tabPaneWeek" style="display:none;">
         <div class="card-header">
             <h2 class="card-title">Сверка за текущую неделю</h2>
+            <span class="report-period" th:text="|${#temporals.format(weekStart, 'dd.MM')} – ${#temporals.format(weekEnd, 'dd.MM.yyyy')}|"></span>
         </div>
-        <p class="text-muted" style="font-size:0.85rem; margin-top:0;">
-            Часы, которые стоят в расписании на ЭТУ календарную неделю (понедельник-пятница),
-            минус уже реально проведённые (по датам, которые уже прошли). Остальное — сколько
-            ещё должно состояться до конца недели.
-        </p>
-        <div class="table-scroll">
-        <table id="sverkaWeekTable">
+        <p class="report-note">«Прошло» учитывает занятия, время которых закончилось. «Вычитано» берётся из журнала. «Предстоит» учитывает занятия по расписанию до конца периода.</p>
+        <p class="report-pending" id="weekPending" role="status" hidden></p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Таблица сверки за неделю">
+        <table id="sverkaWeekTable" class="data-table hour-table">
             <thead>
             <tr>
                 <th>Преподаватель</th><th>Дисциплина</th><th>Группа</th>
-                <th>По расписанию, ч</th><th>Проведено, ч</th><th>Осталось, ч</th>
+                <th>По графику, ч</th><th>Прошло, ч</th><th>Вычитано, ч</th><th>Предстоит, ч</th>
             </tr>
             </thead>
             <tbody id="sverkaWeekBody"></tbody>
@@ -73,17 +78,19 @@
 
     <div class="card" id="tabPaneMonth" style="display:none;">
         <div class="card-header">
-            <h2 class="card-title">Сверка за текущий месяц</h2>
+            <h2 class="card-title">Сверка за месяц</h2>
+            <label class="report-field">Месяц
+                <select id="reportMonth" onchange="loadHours('Month')"></select>
+            </label>
         </div>
-        <p class="text-muted" style="font-size:0.85rem; margin-top:0;">
-            То же самое, что по неделе, но за весь календарный месяц.
-        </p>
-        <div class="table-scroll">
-        <table id="sverkaMonthTable">
+        <p class="report-note">«Прошло» учитывает завершившиеся занятия, «Вычитано» включает корректировки за выбранный месяц. «Предстоит» показывает оставшиеся занятия по расписанию.</p>
+        <p class="report-pending" id="monthPending" role="status" hidden></p>
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Таблица сверки за месяц">
+        <table id="sverkaMonthTable" class="data-table hour-table">
             <thead>
             <tr>
                 <th>Преподаватель</th><th>Дисциплина</th><th>Группа</th>
-                <th>По расписанию, ч</th><th>Проведено, ч</th><th>Осталось, ч</th>
+                <th>По графику, ч</th><th>Прошло, ч</th><th>Вычитано, ч</th><th>Предстоит, ч</th>
             </tr>
             </thead>
             <tbody id="sverkaMonthBody"></tbody>
@@ -96,14 +103,7 @@
             <h2 class="card-title">Проверка вставленных пар за месяц</h2>
             <label style="font-size:0.85rem;">
                 Месяц:
-                <select id="auditMonthSelect" onchange="loadPlacementAudit()">
-                    <option value="1">Январь</option><option value="2">Февраль</option>
-                    <option value="3">Март</option><option value="4">Апрель</option>
-                    <option value="5">Май</option><option value="6">Июнь</option>
-                    <option value="7">Июль</option><option value="8">Август</option>
-                    <option value="9">Сентябрь</option><option value="10">Октябрь</option>
-                    <option value="11">Ноябрь</option><option value="12">Декабрь</option>
-                </select>
+                <select id="auditMonthSelect" onchange="loadPlacementAudit()"></select>
             </label>
         </div>
         <p class="text-muted" style="font-size:0.85rem; margin-top:0;">
@@ -122,10 +122,7 @@
             <label th:if="${isAdmin}">Преподаватель: <select id="filterTeacher"><option value="">Все</option></select></label>
             <label>Группа: <select id="filterGroup"><option value="">Все</option></select></label>
             <label>Дисциплина: <select id="filterDiscipline"><option value="">Все</option></select></label>
-            <label>Год: <select id="yearSelect">
-                <option th:value="${defaultYear}" th:text="${defaultYear}" selected>2026</option>
-                <option th:value="${defaultYear + 1}" th:text="${defaultYear + 1}">2027</option>
-            </select></label>
+            <label>Месяц <select id="recordsMonth" onchange="applyFilters()"><option value="">Все месяцы</option></select></label>
             <button class="btn" onclick="applyFilters()">Применить</button>
         </div>
 
@@ -133,8 +130,8 @@
             <h2 class="card-title">Таблица помесячного учёта</h2>
             <button class="btn btn-outline" onclick="exportCsv()">Экспорт CSV</button>
         </div>
-        <div class="table-scroll">
-        <table id="monthlyTable">
+        <div class="table-scroll" tabindex="0" role="region" aria-label="Таблица журнала часов">
+        <table id="monthlyTable" class="data-table hour-table hour-table-records">
             <thead>
             <tr>
                 <th>Преподаватель</th>
@@ -154,7 +151,7 @@
         </div>
     </div>
 
-    <div class="modal-overlay" id="adjustModal">
+    <div class="modal-overlay" id="adjustModal" th:if="${isAdmin}">
         <div class="modal">
             <div class="modal-header">
                 <h3>Корректировка часов</h3>
@@ -172,80 +169,123 @@
         </div>
     </div>
 
-    <script th:inline="javascript">
-const isAdmin = /*[[${isAdmin}]]*/ false;
+    <script>
+const page = document.getElementById('monthlyPage');
+const isAdmin = page.dataset.admin === 'true';
+const yearSelect = document.getElementById('yearSelect');
+const monthNames = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь'];
+const hourTables = {Semester:'sverkaBody', Week:'sverkaWeekBody', Month:'sverkaMonthBody'};
+const requestsByBody = new Map();
 let allRecords = [];
 let currentRecordId = null;
-
-const sverkaTabNames = ['Semester', 'Week', 'Month', 'Audit', 'Table'];
+let activeTab = 'Semester';
+let recordsRequest = 0;
 
 function showSverkaTab(name) {
-    sverkaTabNames.forEach(n => {
-        const pane = document.getElementById('tabPane' + n);
-        const btn = document.getElementById('tabBtn' + n);
-        if (!pane) return;
-        const active = n === name;
+    activeTab = name;
+    for (const tab of [...Object.keys(hourTables), 'Audit', 'Table']) {
+        const pane = document.getElementById('tabPane' + tab);
+        if (!pane) continue;
+        const active = tab === name;
         pane.style.display = active ? '' : 'none';
-        if (btn) {
-            btn.classList.toggle('btn-primary', active);
-            btn.classList.toggle('btn-outline', !active);
-        }
-    });
+        const button = document.getElementById('tabBtn' + tab);
+        button.classList.toggle('btn-primary', active);
+        button.classList.toggle('btn-outline', !active);
+        button.setAttribute('aria-pressed', String(active));
+    }
+    document.getElementById('reportYearField').hidden = name === 'Week';
+    refreshReport();
 }
 
-async function init() {
-    const gSel = document.getElementById('filterGroup');
-    const dSel = document.getElementById('filterDiscipline');
-
-    if (isAdmin) {
-        const [teachers, groups, disciplines] = await Promise.all([
-            fetch('/api/teachers').then(r => r.json()),
-            fetch('/api/groups').then(r => r.json()),
-            fetch('/api/disciplines').then(r => r.json())
-        ]);
-
-        const tSel = document.getElementById('filterTeacher');
-        teachers.forEach(t => tSel.add(new Option(t.fullName, t.id)));
-        groups.forEach(g => gSel.add(new Option(g.name, g.id)));
-        disciplines.forEach(d => dSel.add(new Option(d.name, d.id)));
-    }
-
-    await loadData();
-    loadSverka();
-    loadPeriodSverka('week', 'sverkaWeekBody');
-    loadPeriodSverka('month', 'sverkaMonthBody');
-    if (isAdmin) {
-        const auditSel = document.getElementById('auditMonthSelect');
-        if (auditSel) {
-            auditSel.value = String(new Date().getMonth() + 1);
-            loadPlacementAudit();
-        }
-    }
+function refreshReport() {
+    updateMonthLabels();
+    if (activeTab === 'Audit') loadPlacementAudit();
+    else if (activeTab === 'Table') loadData();
+    else loadHours(activeTab);
 }
 
-async function loadPeriodSverka(period, bodyId) {
-    const year = document.getElementById('yearSelect').value;
-    const body = document.getElementById(bodyId);
-    if (!body) return;
-    try {
-        const rows = await fetch('/api/hours/sverka/' + period + '?academicYear=' + encodeURIComponent(year))
-            .then(r => r.json());
-        body.innerHTML = '';
-        rows.forEach(r => {
-            const tr = document.createElement('tr');
-            tr.innerHTML = '<td>' + r.teacherName + '</td>' +
-                '<td>' + r.disciplineName + '</td>' +
-                '<td>' + r.groupName + '</td>' +
-                '<td>' + r.plannedHours + '</td>' +
-                '<td>' + r.conductedHours + '</td>' +
-                '<td>' + r.remainingHours + '</td>';
-            body.appendChild(tr);
+function updateMonthLabels() {
+    const year = Number(yearSelect.value);
+    for (const id of ['reportMonth', 'auditMonthSelect', 'recordsMonth']) {
+        const field = document.getElementById(id);
+        if (!field) continue;
+        [...field.options].filter(option => option.value).forEach(option => {
+            const month = Number(option.value);
+            option.textContent = monthNames[month - 1] + ' ' + (month >= 7 ? year : year + 1);
         });
-        if (!rows.length) {
-            body.innerHTML = '<tr><td colspan="6" class="text-muted" style="text-align:center;padding:1rem;">Нет данных</td></tr>';
+    }
+}
+
+function init() {
+    for (const id of ['reportMonth', 'auditMonthSelect', 'recordsMonth']) {
+        const field = document.getElementById(id);
+        if (!field) continue;
+        for (let offset = 0; offset < monthNames.length; offset++) {
+            const month = (offset + 6) % monthNames.length;
+            field.add(new Option(monthNames[month], month + 1));
         }
-    } catch (e) {
-        console.error('period sverka (' + period + ') load failed', e);
+        if (id !== 'recordsMonth') field.value = page.dataset.month;
+    }
+    showSverkaTab('Semester');
+}
+
+function tableMessage(body, columns, message) {
+    body.replaceChildren();
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = columns;
+    cell.className = 'table-message';
+    cell.textContent = message;
+}
+
+async function loadHours(period) {
+    const body = document.getElementById(hourTables[period]);
+    const request = (requestsByBody.get(body) || 0) + 1;
+    requestsByBody.set(body, request);
+    const semester = period === 'Semester';
+    const columns = semester ? 6 : 7;
+    const pending = document.getElementById(period.toLowerCase() + 'Pending');
+    if (pending) pending.hidden = true;
+    const params = new URLSearchParams();
+    if (period !== 'Week') params.set('academicYear', yearSelect.value);
+    if (period === 'Month') params.set('month', document.getElementById('reportMonth').value);
+    const url = '/api/hours/sverka' + (semester ? '' : '/' + period.toLowerCase()) + '?' + params;
+    tableMessage(body, columns, 'Загрузка…');
+    try {
+        const response = await fetch(url);
+        if (!response.ok) throw Error();
+        const rows = await response.json();
+        if (requestsByBody.get(body) !== request) return;
+        const label = document.getElementById('sverkaSemesterLabel');
+        if (semester) label.textContent = rows.length ? rows[0].semester + ' семестр' : '';
+        if (!rows.length) {
+            tableMessage(body, columns, 'За выбранный период часов нет.');
+            return;
+        }
+        body.replaceChildren();
+        const fragment = document.createDocumentFragment();
+        let difference = 0;
+        for (const entry of rows) {
+            const row = document.createElement('tr');
+            const values = [entry.teacherName, entry.disciplineName, entry.groupName, entry.plannedHours];
+            if (!semester) {
+                values.push(entry.elapsedHours);
+                difference += Math.max(0, entry.elapsedHours - entry.conductedHours);
+            }
+            values.push(entry.conductedHours, entry.remainingHours);
+            values.forEach((value, i) => {
+                const cell = row.insertCell();
+                if (i >= 3) cell.className = 'hour-number';
+                cell.textContent = value;
+            });
+            fragment.append(row);
+        }
+        body.append(fragment);
+        if (pending && difference) {
+            pending.textContent = 'По расписанию прошло на ' + difference + ' ч больше, чем вычитано по этим нагрузкам.';
+            pending.hidden = false;
+        }
+    } catch {
+        if (requestsByBody.get(body) === request) tableMessage(body, columns, 'Не удалось загрузить сверку часов.');
     }
 }
 
@@ -326,69 +366,36 @@ async function insertSuggestedPair(loadId, dayRu, startTime, endTime, room, btn)
     }
 }
 
-async function loadSverka() {
-    const year = document.getElementById('yearSelect').value;
-    try {
-        const rows = await fetch('/api/hours/sverka?academicYear=' + encodeURIComponent(year))
-            .then(r => r.json());
-        const body = document.getElementById('sverkaBody');
-        const label = document.getElementById('sverkaSemesterLabel');
-        body.innerHTML = '';
-        if (rows.length) {
-            label.textContent = rows[0].semester + ' семестр';
-        }
-        rows.forEach(r => {
-            const tr = document.createElement('tr');
-            tr.innerHTML = '<td>' + r.teacherName + '</td>' +
-                '<td>' + r.disciplineName + '</td>' +
-                '<td>' + r.groupName + '</td>' +
-                '<td>' + r.plannedHours + '</td>' +
-                '<td>' + r.conductedHours + '</td>' +
-                '<td>' + r.remainingHours + '</td>';
-            body.appendChild(tr);
-        });
-        if (!rows.length) {
-            body.innerHTML = '<tr><td colspan="6" class="text-muted" style="text-align:center;padding:1rem;">Нет данных</td></tr>';
-        }
-    } catch (e) {
-        console.error('sverka load failed', e);
-    }
-}
-
 async function loadData() {
-    const year = document.getElementById('yearSelect').value;
-
-    allRecords = await fetch('/api/monthly-records?year=' + encodeURIComponent(year))
-        .then(r => r.json())
-        .catch(() => []);
-
-    if (!isAdmin) {
-        fillTeacherFiltersFromData();
+    const request = ++recordsRequest;
+    const body = document.getElementById('monthlyBody');
+    tableMessage(body, isAdmin ? 10 : 9, 'Загрузка…');
+    try {
+        const response = await fetch('/api/monthly-records?year=' + encodeURIComponent(yearSelect.value));
+        if (!response.ok) throw Error();
+        const records = await response.json();
+        if (request !== recordsRequest) return;
+        allRecords = records;
+        fillFilter('filterTeacher', records, 'teacherId', 'teacherName');
+        fillFilter('filterGroup', records, 'groupId', 'groupName');
+        fillFilter('filterDiscipline', records, 'disciplineId', 'disciplineName');
+        applyFilters();
+    } catch {
+        if (request === recordsRequest) {
+            allRecords = [];
+            tableMessage(body, isAdmin ? 10 : 9, 'Не удалось загрузить журнал.');
+        }
     }
-
-    applyFilters();
 }
 
-function fillTeacherFiltersFromData() {
-    const gSel = document.getElementById('filterGroup');
-    const dSel = document.getElementById('filterDiscipline');
-    if (!gSel || !dSel) return;
-
-    const groups = new Map();
-    const disciplines = new Map();
-    allRecords.forEach(r => {
-        if (r.groupId != null) groups.set(r.groupId, r.groupName);
-        if (r.disciplineId != null) disciplines.set(r.disciplineId, r.disciplineName);
-    });
-
-    const keepG = gSel.value;
-    const keepD = dSel.value;
-    gSel.innerHTML = '<option value="">Все</option>';
-    dSel.innerHTML = '<option value="">Все</option>';
-    groups.forEach((name, id) => gSel.add(new Option(name, id)));
-    disciplines.forEach((name, id) => dSel.add(new Option(name, id)));
-    gSel.value = keepG;
-    dSel.value = keepD;
+function fillFilter(id, records, valueKey, nameKey) {
+    const field = document.getElementById(id);
+    if (!field) return;
+    const selected = field.value;
+    const entries = new Map(records.filter(row => row[valueKey] != null).map(row => [String(row[valueKey]), row[nameKey]]));
+    field.replaceChildren(new Option('Все', ''));
+    [...entries].sort((a, b) => a[1].localeCompare(b[1], 'ru')).forEach(([value, name]) => field.add(new Option(name, value)));
+    if (entries.has(selected)) field.value = selected;
 }
 
 function escapeHtml(s) {
@@ -399,56 +406,46 @@ function escapeHtml(s) {
         .replace(/"/g, '&quot;');
 }
 
-function escapeJsAttr(s) {
-    return String(s == null ? '' : s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
 function applyFilters() {
-    const tFilterEl = document.getElementById('filterTeacher');
-    const tFilter = tFilterEl ? tFilterEl.value : '';
-    const gFilter = document.getElementById('filterGroup') ? document.getElementById('filterGroup').value : '';
-    const dFilter = document.getElementById('filterDiscipline') ? document.getElementById('filterDiscipline').value : '';
-
-    const filtered = allRecords.filter(r => {
-        let match = true;
-        if (isAdmin && tFilter && r.teacherId != tFilter) match = false;
-        if (gFilter && r.groupId != gFilter) match = false;
-        if (dFilter && r.disciplineId != dFilter) match = false;
-        return match;
-    });
-
-    const tbody = document.getElementById('monthlyBody');
-    tbody.innerHTML = '';
-
-    if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="10" class="text-muted" style="text-align:center;padding:2rem">Нет данных за выбранный период</td></tr>';
+    const teacher = document.getElementById('filterTeacher')?.value;
+    const group = document.getElementById('filterGroup').value;
+    const discipline = document.getElementById('filterDiscipline').value;
+    const month = document.getElementById('recordsMonth').value;
+    const rows = allRecords.filter(entry =>
+        (!teacher || String(entry.teacherId) === teacher) &&
+        (!group || String(entry.groupId) === group) &&
+        (!discipline || String(entry.disciplineId) === discipline) &&
+        (!month || String(entry.month) === month));
+    const body = document.getElementById('monthlyBody');
+    if (!rows.length) {
+        tableMessage(body, isAdmin ? 10 : 9, 'За выбранный период записей нет.');
         return;
     }
-
-    const monthNames = ['','январь','февраль','март','апрель','май','июнь','июль','август','сентябрь','октябрь','ноябрь','декабрь'];
-    filtered.forEach(r => {
-        const tr = document.createElement('tr');
-        const hasId = r.id != null && r.id !== 0;
-        const planned = r.plannedHours != null ? r.plannedHours : (r.hours || 0);
-        const conducted = r.conductedHours != null ? r.conductedHours : 0;
-        const adj = r.adjustedHours != null ? r.adjustedHours : '-';
-        const adjClass = r.adjustedHours != null ? 'text-success' : '';
-        const btn = hasId
-            ? '<button class="btn btn-sm btn-secondary" onclick="openAdjust(' + r.id + ', \'' + escapeJsAttr(r.teacherName) + '\', \'' + escapeJsAttr(r.disciplineName) + '\', ' + conducted + ', \'' + escapeJsAttr(r.note) + '\')">Изменить</button>'
-            : '-';
-        tr.innerHTML =
-            '<td>' + escapeHtml(r.teacherName || '-') + '</td>' +
-            '<td>' + escapeHtml(r.disciplineName || '-') + '</td>' +
-            '<td>' + escapeHtml(r.groupName || '-') + '</td>' +
-            '<td>' + escapeHtml(monthNames[r.month] || r.month) + '</td>' +
-            '<td>' + planned + '</td>' +
-            '<td><strong>' + conducted + '</strong></td>' +
-            '<td class="' + adjClass + '">' + escapeHtml(adj) + '</td>' +
-            '<td>' + escapeHtml(r.note || '-') + '</td>' +
-            '<td>' + escapeHtml(r.changedBy || '-') + '</td>' +
-            (isAdmin ? '<td>' + btn + '</td>' : '');
-        tbody.appendChild(tr);
-    });
+    const fragment = document.createDocumentFragment();
+    for (const entry of rows) {
+        const row = document.createElement('tr');
+        const credited = entry.conductedHours ?? 0;
+        const values = [entry.teacherName, entry.disciplineName, entry.groupName, monthNames[entry.month - 1],
+            entry.plannedHours ?? entry.hours ?? 0, credited, entry.adjustedHours, entry.note, entry.changedBy];
+        values.forEach((value, i) => {
+            const cell = row.insertCell();
+            if (i >= 4 && i <= 6) cell.className = 'hour-number';
+            cell.textContent = value ?? '—';
+        });
+        if (isAdmin) {
+            const cell = row.insertCell();
+            if (entry.id) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'btn btn-sm btn-secondary';
+                button.textContent = 'Изменить';
+                button.onclick = () => openAdjust(entry.id, entry.teacherName, entry.disciplineName, credited, entry.note);
+                cell.append(button);
+            }
+        }
+        fragment.append(row);
+    }
+    body.replaceChildren(fragment);
 }
 
 function openAdjust(id, teacher, discipline, hours, note) {
@@ -477,7 +474,6 @@ function saveAdjust() {
         if (!r.ok) { showToast('Не удалось сохранить', 'danger'); return; }
         closeAdjust();
         loadData();
-        loadSverka();
     });
 }
 

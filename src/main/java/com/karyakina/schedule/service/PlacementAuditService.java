@@ -58,7 +58,7 @@ public class PlacementAuditService {
 
     public List<PlacementGap> auditMonth(Integer academicYear, int month) {
         int year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
-        int calendarYear = month >= 9 ? year : year + 1;
+        int calendarYear = AcademicYearUtil.monthOf(year, month).getYear();
         LocalDate representative = LocalDate.of(calendarYear, month, 15);
         int semester = AcademicYearUtil.semesterOfDate(representative);
         if (semester == 0) {

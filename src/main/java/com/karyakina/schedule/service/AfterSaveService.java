@@ -121,7 +121,7 @@ public class AfterSaveService {
         job.status = Status.RUNNING;
         step(job, "Снимаем пары с дней экзаменов и практик", () -> specialEventService.reapplyEvents(job.academicYear));
         step(job, "Засчитываем прошедшие пары",
-                () -> scheduleService.autoDeductHours(AcademicYearUtil.getCurrentAcademicYearStart()));
+                () -> scheduleService.autoDeductHours(job.academicYear));
         if (settingsService.isPaceRecalculationEnabled()) {
             for (int semester : job.semesters) {
                 step(job, "Пересчитываем часы " + semester + " семестра", () -> {

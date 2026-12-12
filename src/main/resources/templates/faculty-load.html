@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" th:replace="~{layout/main :: page('teacher-load', ~{::topbarLeft}, ~{::topbarRight}, ~{::pageContent})}">
+<body>
+<div th:fragment="topbarLeft" class="topbar-left"><h1 class="topbar-title">Моя нагрузка</h1></div>
+<div th:fragment="topbarRight" class="topbar-right"><a href="/time-sync" class="btn btn-secondary">Сверка часов</a></div>
+<main class="app-content faculty-home" th:fragment="pageContent">
+    <div class="faculty-heading"><h1 th:text="${currentUserName}"></h1><div th:replace="~{fragments/faculty-period :: period}"></div></div>
+    <section class="card"><h2>Нагрузка на семестр</h2>
+        <dl class="faculty-totals"><div><dt>План</dt><dd th:text="|${planned} ч|"></dd></div><div><dt>Вычитано</dt><dd th:text="|${conducted} ч|"></dd></div></dl>
+        <p th:if="${myLoads.isEmpty()}">В выбранном семестре вам ещё не назначили нагрузку.</p>
+        <div class="desk-scroll" th:unless="${myLoads.isEmpty()}"><table class="data-table"><thead><tr><th>Дисциплина</th><th>Группа</th><th>План, ч</th><th>К сегодня по расписанию, ч</th><th>Вычитано, ч</th><th>Состояние</th></tr></thead>
+            <tbody><tr th:each="row : ${myLoads}"><td th:text="${row.discipline}"></td><td th:text="${row.groupName}"></td><td th:text="${row.plannedHours}"></td><td th:text="${row.expectedHours}"></td><td th:text="${row.readHours}"></td><td th:text="${row.label}"></td></tr></tbody>
+        </table></div>
+    </section>
+</main></body></html>

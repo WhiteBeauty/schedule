@@ -38,6 +38,9 @@ public interface LessonInstanceRepository extends JpaRepository<LessonInstance, 
     @EntityGraph(attributePaths = {"schedule", "teacherLoad", "teacherLoad.teacher", "teacherLoad.group", "teacherLoad.discipline"})
     List<LessonInstance> findByLessonDate(LocalDate lessonDate);
 
+    @EntityGraph(attributePaths = {"schedule", "teacherLoad", "teacherLoad.teacher", "teacherLoad.group", "teacherLoad.discipline"})
+    List<LessonInstance> findByLessonDateAndAcademicYear(LocalDate lessonDate, Integer academicYear);
+
     @Query("SELECT li.schedule.id FROM LessonInstance li WHERE li.lessonDate = :date")
     List<Long> findScheduleIdsByLessonDate(@Param("date") LocalDate date);
 

@@ -1177,8 +1177,39 @@ input:disabled, select:disabled, textarea:disabled {
 label { font-size: 13px; font-weight: 600; }
 
 .table-scroll {
+    min-width: 0;
+    max-width: 100%;
     overflow-x: auto;
 }
+
+.monthly-toolbar, .monthly-toolbar .mode-tabs {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.monthly-toolbar {
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.report-field { display: grid; gap: 4px; font-size: 13px; min-width: 10rem; }
+.report-field[hidden] { display: none; }
+.monthly-page .card-header { flex-wrap: wrap; }
+.report-note, .report-period { color: var(--color-text-muted); font-size: 13px; }
+.report-note { margin: 0 0 12px; }
+.report-pending { margin: 0 0 12px; padding: 8px 12px; border-radius: var(--radius-control); color: var(--color-warning-text); background: var(--color-warning-bg); font-size: 13px; }
+.hour-table { table-layout: fixed; min-width: 650px; }
+.hour-table.hour-table-records { min-width: 850px; }
+.hour-table th, .hour-table td { padding: 9px 10px; white-space: normal; overflow-wrap: anywhere; }
+.hour-table th:first-child { width: 16%; }
+.hour-table th:nth-child(2) { width: 24%; }
+.hour-table th:nth-child(3) { width: 16%; }
+.hour-table-records th:first-child, .hour-table-records th:nth-child(3) { width: 12%; }
+.hour-table-records th:nth-child(2) { width: 16%; }
+.hour-table .hour-number { font-variant-numeric: tabular-nums; }
+.hour-table .table-message { text-align: center; padding: 20px; color: var(--color-text-muted); }
 
 table {
     width: 100%;
@@ -1557,3 +1588,38 @@ tr:hover td { background: var(--color-bg); }
 .desk-planner td.is-target { outline: 2px solid var(--color-primary, #365b97); background: #e3f1e9; }
 .desk-planner td.is-blocked { outline: 2px solid #a53a3a; background: #fbe9e9; }
 .desk-planner button[aria-pressed="true"] { outline: 3px solid var(--color-primary, #365b97); }
+
+.topbar-leading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.mobile-nav-toggle { display: none; }
+@media (max-width: 720px) {
+    .mobile-nav-toggle { display: inline-flex; }
+    .sidebar.is-open { display: flex; position: absolute; top: var(--topbar-height); height: auto; max-height: calc(100dvh - var(--topbar-height)); overflow-y: auto; z-index: 40; }
+    .sidebar.is-open .sidebar-brand { display: none; }
+}
+
+.faculty-home { max-width: 1240px; width: 100%; margin: 0 auto; }
+.faculty-home h1, .faculty-home h2, .faculty-home p { margin-top: 0; }
+.faculty-home h1 { font-size: clamp(24px, 3vw, 36px); margin-bottom: 0; }
+.faculty-home h2 { font-size: 20px; margin-bottom: 14px; }
+.faculty-heading, .faculty-period { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.faculty-date, .faculty-lesson span, .faculty-tile span:not(.icon), .faculty-period label { color: var(--color-text-muted); font-size: 14px; }
+.faculty-date { margin-bottom: 4px; }
+.faculty-grid, .faculty-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.faculty-home .card { min-width: 0; }
+.faculty-next { background: var(--color-primary); color: white; border: 0; }
+.faculty-next [data-content] strong { display: block; font-size: clamp(23px, 3vw, 32px); line-height: 1.15; margin: 12px 0; }
+.faculty-next [data-content] p, .faculty-next [data-content] span { color: inherit; }
+.faculty-lesson { display: flex; gap: 14px; padding: 10px 0; border-top: 1px solid var(--color-border-light); }
+.faculty-lesson time, .faculty-totals dd { font-variant-numeric: tabular-nums; }
+.faculty-lesson span, .faculty-tile span:not(.icon) { display: block; }
+.faculty-totals { display: flex; gap: clamp(18px, 6vw, 80px); flex-wrap: wrap; margin: 16px 0; }
+.faculty-totals dt { color: var(--color-text-muted); }
+.faculty-totals dd { margin: 2px 0; font-size: 26px; font-weight: 650; }
+.faculty-tile { display: flex; align-items: center; gap: 14px; text-decoration: none; color: var(--color-text); }
+.faculty-tile strong { display: block; margin-bottom: 3px; }
+.faculty-tile:hover { border-color: var(--color-primary); }
+.faculty-disclosure summary { cursor: pointer; font-weight: 600; }
+.faculty-disclosure[open] summary { margin-bottom: 14px; }
+.nav-unread { margin-left: auto; border-radius: 12px; color: white; background: var(--color-primary); padding: 1px 7px; font-size: 12px; }
+[data-unread-badge][hidden] { display: none; }
+@media(max-width: 760px) { .faculty-grid, .faculty-links { grid-template-columns: 1fr; } }

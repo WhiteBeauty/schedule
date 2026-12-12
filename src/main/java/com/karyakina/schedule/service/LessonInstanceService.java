@@ -10,7 +10,6 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
 import java.time.temporal.WeekFields;
 import java.util.HashSet;
 import java.util.List;
@@ -23,6 +22,7 @@ import java.util.Set;
 @Slf4j
 public class LessonInstanceService {
 
+    private final java.time.Clock clock;
     private final LessonInstanceRepository instanceRepository;
     private final ScheduleRepository scheduleRepository;
     private final TeacherLoadRepository loadRepository;
@@ -40,12 +40,15 @@ public class LessonInstanceService {
 
     @Transactional
     public List<LessonInstance> generateInstancesForDate(LocalDate date, Integer academicYear) {
+        return generateInstancesForDate(date, academicYear, scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, date.getDayOfWeek()));
+    }
+
+    @Transactional
+    public List<LessonInstance> generateInstancesForDate(LocalDate date, Integer academicYear, List<Schedule> schedules) {
         if (com.karyakina.schedule.util.AcademicYearUtil.isVacation(date)) {
-            return instanceRepository.findByLessonDate(date);
+            return instanceRepository.findByLessonDateAndAcademicYear(date, academicYear);
         }
         int dateSemester = com.karyakina.schedule.util.AcademicYearUtil.semesterOfDate(date);
-
-        List<Schedule> schedules = scheduleRepository.findByAcademicYear(academicYear);
         int currentWeek = computeAcademicWeek(date, academicYear);
         Set<Long> existing = new HashSet<>(instanceRepository.findScheduleIdsByLessonDate(date));
 
@@ -54,12 +57,11 @@ public class LessonInstanceService {
             if (existing.contains(schedule.getId())) continue;
             if (!com.karyakina.schedule.util.ScheduleOccurrence.occursOn(schedule, date, currentWeek, dateSemester)) continue;
 
-            long minutes = ChronoUnit.MINUTES.between(schedule.getStartTime(), schedule.getEndTime());
-            int hours = (int) Math.max(1, Math.round(minutes / 60.0));
+            int hours = HourAccountingService.pairHours(schedule);
             instanceRepository.insertPlannedIfAbsent(schedule.getId(), date, academicYear, hours,
                     schedule.getTeacherLoad().getId(), schedule.getTeacherLoad().getTeacher().getId());
         }
-        return instanceRepository.findByLessonDate(date);
+        return instanceRepository.findByLessonDateAndAcademicYear(date, academicYear);
     }
 
     @Transactional
@@ -262,7 +264,7 @@ public class LessonInstanceService {
         if (delta == 0) return;
         load.setReadHours(Math.max(0, newReadHours));
         loadRepository.save(load);
-        upsertMonthly(load, LocalDate.now().getMonthValue(), delta, "Ручная корректировка вычитанных часов", changedBy);
+        upsertMonthly(load, LocalDate.now(clock).getMonthValue(), delta, "Ручная корректировка вычитанных часов", changedBy);
     }
 
     private void addHours(TeacherLoad load, int hours, LocalDate date, String note, String changedBy) {

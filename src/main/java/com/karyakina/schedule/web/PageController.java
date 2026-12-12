@@ -4,6 +4,7 @@ import com.karyakina.schedule.domain.Teacher;
 import com.karyakina.schedule.domain.User;
 import com.karyakina.schedule.dto.DashboardMetricsDto;
 import com.karyakina.schedule.repository.TeacherRepository;
+import com.karyakina.schedule.repository.TeacherLoadRepository;
 import com.karyakina.schedule.repository.UserRepository;
 import com.karyakina.schedule.service.NotificationService;
 import com.karyakina.schedule.service.OverviewService;
@@ -17,6 +18,13 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 
 import java.time.LocalDate;
+import java.time.Clock;
+import java.util.Comparator;
+import java.util.List;
+import com.karyakina.schedule.service.HourAccountingService;
+import com.karyakina.schedule.service.HourAccountingService.LoadProgress;
+import com.karyakina.schedule.service.MonthScheduleService;
+import com.karyakina.schedule.repository.CuratorshipRepository;
 
 @Controller
 @RequiredArgsConstructor
@@ -25,8 +33,13 @@ public class PageController {
     private final TeacherLoadService teacherLoadService;
     private final UserRepository userRepository;
     private final TeacherRepository teacherRepository;
+    private final TeacherLoadRepository teacherLoadRepository;
     private final OverviewService overviewService;
+    private final HourAccountingService accounting;
+    private final MonthScheduleService calendar;
+    private final CuratorshipRepository curators;
     private final NotificationService notificationService;
+    private final Clock clock;
 
     @GetMapping("/")
     public String redirect() {
@@ -58,8 +71,28 @@ public class PageController {
         return ("" + parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
     }
 
+    private void facultyPeriod(Model model, User user, int year, Integer selected) {
+        int term = selected == null ? AcademicYearUtil.getCurrentSemester() : selected;
+        if (term != 1 && term != 2) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST);
+        var own = user.getTeacher() == null ? List.<LoadProgress>of()
+                : accounting.progressToDate(year, term, user.getTeacher().getId()).values().stream()
+                    .filter(l -> l.plannedHours() > 0 || l.readHours() > 0)
+                    .sorted(Comparator.comparing(LoadProgress::discipline)
+                            .thenComparing(LoadProgress::groupName)).toList();
+        model.addAttribute("myLoads", own);
+        int planned = own.stream().mapToInt(LoadProgress::plannedHours).sum();
+        int conducted = own.stream().mapToInt(LoadProgress::readHours).sum();
+        model.addAttribute("planned", planned);
+        model.addAttribute("conducted", conducted);
+        model.addAttribute("remaining", Math.max(0, planned - conducted));
+        model.addAttribute("pendingBlockHours", own.stream().filter(l -> l.status().equals("PRACTICE")).mapToInt(l -> l.plannedHours()).sum());
+        model.addAttribute("semester", term);
+        model.addAttribute("currentAcademicYear", year + "/" + (year + 1));
+        model.addAttribute("year", year);
+    }
+
     @GetMapping("/dashboard")
-    public String dashboard(Model model, Authentication authentication,
+    public String dashboard(Model model, Authentication authentication, @RequestParam(required = false) Integer semester,
                             @RequestParam(name = "year", required = false) Integer yearParam) {
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
@@ -72,6 +105,19 @@ public class PageController {
         model.addAttribute("year", year);
         model.addAttribute("currentSemester", AcademicYearUtil.getCurrentSemester());
 
+        if (user.getRole() != User.Role.ADMIN) {
+            facultyPeriod(model, user, year, semester);
+            Teacher teacher = user.getTeacher();
+            LocalDate today = LocalDate.now(clock);
+            model.addAttribute("today", today);
+            var entries = teacher == null ? null : calendar.getRange(today, today, null, teacher.getId(), null, false);
+            model.addAttribute("todayLessons", entries == null ? List.of() : entries.lessons().stream()
+                    .filter(l -> teacher.getId().equals(l.actualTeacherId())).toList());
+            model.addAttribute("todayBlocks", entries == null ? List.of() : entries.events());
+            model.addAttribute("myGroups", teacher == null ? List.of() : curators.findByTeacherId(teacher.getId()).stream()
+                    .map(c -> c.getGroup().getName()).distinct().sorted().toList());
+            return "faculty-dashboard";
+        }
         DashboardMetricsDto metrics = overviewService.buildDashboardMetrics(year);
         model.addAttribute("metrics", metrics);
         model.addAttribute("todayLabel", java.time.format.DateTimeFormatter
@@ -103,7 +149,7 @@ public class PageController {
     }
 
     @GetMapping("/teacher-load")
-    public String teacherLoad(Model model, Authentication authentication,
+    public String teacherLoad(Model model, Authentication authentication, @RequestParam(required = false) Integer semester,
                               @RequestParam(name = "year", required = false) Integer yearParam) {
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
@@ -113,6 +159,10 @@ public class PageController {
         addUserChrome(model, user, "teacher-load");
         model.addAttribute("year", year);
         model.addAttribute("currentAcademicYear", AcademicYearUtil.getAcademicYearString());
+        if (user.getRole() != User.Role.ADMIN) {
+            facultyPeriod(model, user, year, semester);
+            return "faculty-load";
+        }
         model.addAttribute("summary", overviewService.buildTeacherLoadSummary(year));
         return "teacher-load";
     }
@@ -144,6 +194,7 @@ public class PageController {
 
         Integer year = yearParam != null ? yearParam : AcademicYearUtil.getCurrentAcademicYearStart();
 
+        if (user.getRole() != User.Role.ADMIN) return "redirect:/time-sync";
         addUserChrome(model, user, "reports");
         model.addAttribute("year", year);
         model.addAttribute("currentAcademicYear", AcademicYearUtil.getAcademicYearString());
@@ -171,7 +222,7 @@ public class PageController {
         Teacher teacher = getTeacherFromAuth(authentication);
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
-        model.addAttribute("isAdmin", user.getRole() == User.Role.ADMIN);
+        addUserChrome(model, user, "time-sync");
         model.addAttribute("teacherId", teacher != null ? teacher.getId() : null);
         model.addAttribute("currentAcademicYear", AcademicYearUtil.getAcademicYearString());
         model.addAttribute("defaultYear", AcademicYearUtil.getCurrentAcademicYearStart());
@@ -186,7 +237,7 @@ public class PageController {
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(clock);
         int calendarYear = yearParam != null ? yearParam : today.getYear();
         int calendarMonth = monthParam != null ? monthParam : today.getMonthValue();
 
@@ -204,7 +255,7 @@ public class PageController {
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
 
-        addUserChrome(model, user, "settings");
+        addUserChrome(model, user, user.getRole() == User.Role.ADMIN ? "settings" : "curatorship");
         model.addAttribute("teacherId", teacher != null ? teacher.getId() : null);
         model.addAttribute("currentAcademicYear", AcademicYearUtil.getAcademicYearString());
         model.addAttribute("defaultYear", AcademicYearUtil.getCurrentAcademicYearStart());
@@ -223,23 +274,33 @@ public class PageController {
         addUserChrome(model, user, user.getRole() == User.Role.ADMIN ? "settings" : "teacher-load");
         model.addAttribute("defaultYear", AcademicYearUtil.getCurrentAcademicYearStart());
         model.addAttribute("year", AcademicYearUtil.getCurrentAcademicYearStart());
-        return user.getRole() == User.Role.ADMIN ? "admin-teachers" : "teachers";
+        return user.getRole() == User.Role.ADMIN ? "admin-teachers" : "redirect:/teacher-load";
     }
 
     @GetMapping("/monthly")
     public String monthly(Authentication authentication, Model model,
                           @RequestParam(name = "year", required = false) Integer yearParam) {
-        Teacher teacher = getTeacherFromAuth(authentication);
-        User user = userRepository.findByEmail(authentication.getName())
-                .orElseThrow(() -> new RuntimeException("User not found"));
+        User user = userRepository.findByEmail(authentication.getName()).orElseThrow();
+        LocalDate today = LocalDate.now(clock);
+        int currentYear = AcademicYearUtil.academicYearOf(today);
+        int year = yearParam != null ? yearParam : currentYear;
+        var years = new java.util.TreeSet<>(Comparator.<Integer>reverseOrder());
+        if (user.getRole() == User.Role.ADMIN) {
+            years.addAll(teacherLoadRepository.findAcademicYears());
+        } else if (user.getTeacher() != null) {
+            years.addAll(teacherLoadRepository.findAcademicYearsForTeacher(user.getTeacher().getId()));
+        }
+        years.add(currentYear + 1);
+        years.add(currentYear);
+        years.add(year);
+        LocalDate monday = today.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY));
 
-        Integer year = yearParam != null ? yearParam : AcademicYearUtil.getCurrentAcademicYearStart();
-
-        addUserChrome(model, user, "settings");
-        model.addAttribute("year", year);
-        model.addAttribute("defaultYear", year);
-        model.addAttribute("teacherId", teacher != null ? teacher.getId() : null);
-        model.addAttribute("currentAcademicYear", AcademicYearUtil.getAcademicYearString());
+        addUserChrome(model, user, user.getRole() == User.Role.ADMIN ? "settings" : "time-sync");
+        model.addAttribute("selectedYear", year);
+        model.addAttribute("reportYears", years);
+        model.addAttribute("currentMonth", today.getMonthValue());
+        model.addAttribute("weekStart", monday);
+        model.addAttribute("weekEnd", monday.plusDays(4));
         return "monthly";
     }
 

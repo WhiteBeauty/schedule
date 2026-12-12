@@ -10,6 +10,7 @@ public record MonthEventDto(
         String groupName,
         String disciplineName,
         LocalDate startDate,
-        LocalDate endDate
+        LocalDate endDate,
+        Long teacherId
 ) {
 }

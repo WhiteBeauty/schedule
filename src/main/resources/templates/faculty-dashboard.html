@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org" th:replace="~{layout/main :: page('dashboard', ~{::topbarLeft}, ~{::topbarRight}, ~{::pageContent})}">
+<body>
+<div th:fragment="topbarLeft" class="topbar-left"><h1 class="topbar-title">Мой кабинет</h1></div>
+<div th:fragment="topbarRight" class="topbar-right"><a class="topbar-bell" href="/notifications" aria-label="Уведомления"><span th:replace="~{fragments/icons :: bell}"></span><span class="topbar-bell-badge" data-unread-badge hidden></span></a></div>
+<main th:fragment="pageContent" class="app-content faculty-home">
+    <header class="faculty-heading"><div><p class="faculty-date" th:text="${#temporals.format(today,'dd.MM.yyyy')}"></p><h1 th:text="${currentUserName}"></h1></div>
+        <a class="btn btn-secondary" th:href="@{/schedule(year=${year},semester=${semester})}"><span th:replace="~{fragments/icons :: calendar}"></span>Моё расписание</a>
+    </header>
+    <div class="faculty-grid">
+        <section class="card desk-upcoming faculty-next" id="deskUpcoming" aria-live="polite">
+            <h2>Следующая пара</h2><div data-content>Загрузка…</div>
+        </section>
+        <section class="card faculty-today"><h2>Сегодня</h2>
+            <p th:if="${todayLessons.isEmpty() and todayBlocks.isEmpty()}">Сегодня в вашем расписании занятий нет.</p>
+            <div class="faculty-lesson" th:each="l : ${todayLessons}">
+                <time th:text="${l.startTime}"></time><div><strong th:text="${l.disciplineName}"></strong><span th:text="|${l.groupName} · ${l.roomLabel()}|"></span></div>
+            </div>
+            <div class="faculty-lesson" th:each="b : ${todayBlocks}"><div><strong th:text="${b.typeLabel}"></strong><span th:text="|${b.groupName} · ${b.startDate} – ${b.endDate}|"></span></div></div>
+        </section>
+    </div>
+    <section class="card faculty-hours"><div class="faculty-heading"><h2>Мои часы</h2><div th:replace="~{fragments/faculty-period :: period}"></div></div>
+        <dl class="faculty-totals"><div><dt>План на семестр</dt><dd th:text="|${planned} ч|"></dd></div><div><dt>Вычитано</dt><dd th:text="|${conducted} ч|"></dd></div><div><dt>Осталось</dt><dd th:text="|${remaining} ч|"></dd></div></dl>
+        <p th:if="${pendingBlockHours > 0}" th:text="|Из плана ${pendingBlockHours} ч отведено под отдельные блоки. Даты ещё не назначены.|"></p>
+        <a th:href="@{/teacher-load(year=${year},semester=${semester})}">По дисциплинам и группам</a>
+    </section>
+    <div class="faculty-links">
+        <a class="card faculty-tile" href="/curatorship"><span th:replace="~{fragments/icons :: users}"></span><div><strong>Кураторство</strong><span th:text="${myGroups.isEmpty() ? 'Кураторская группа не назначена' : #strings.listJoin(myGroups, ', ')}"></span></div></a>
+        <a class="card faculty-tile" href="/time-sync"><span th:replace="~{fragments/icons :: check-circle}"></span><div><strong>Сверка часов</strong><span>План и факт по моим дисциплинам</span></div></a>
+    </div>
+    <section class="card" id="deskBoard"><h2>Биржа замен</h2><div data-content>Загрузка…</div></section>
+    <details class="card faculty-disclosure">
+        <summary>Сообщить об отсутствии</summary>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end;">
+            <label class="field" style="margin:0;">
+                <span>Причина</span>
+                <select id="absenceReason">
+                    <option value="больничный">Больничный</option>
+                    <option value="форс-мажор">Форс-мажор</option>
+                </select>
+            </label>
+            <label class="field" style="margin:0;"><span>С</span><input type="date" id="absenceStart"></label>
+            <label class="field" style="margin:0;"><span>По</span><input type="date" id="absenceEnd"></label>
+            <button type="button" class="btn" id="absenceSubmit">Сообщить</button>
+        </div>
+        <div id="absenceResult" style="margin-top:12px;"></div>
+        <div id="absenceList" style="margin-top:12px;"></div>
+    </details>
+    <div th:replace="~{fragments/feedback :: teacherFeedback}"></div>
+    <script src="/js/schedule-desk.js" defer></script><script src="/js/faculty-absence.js" defer></script>
+</main>
+</body></html>

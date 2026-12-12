@@ -43,6 +43,7 @@ public class CalendarSlotFinder {
     private final SickLeaveRepository sickLeaveRepository;
     private final ClassroomRepository classroomRepository;
     private final SettingsService settingsService;
+    private final java.time.Clock clock;
 
     @org.springframework.transaction.annotation.Transactional(readOnly = true)
     public Calendar open(int academicYear, LocalDate from, LocalDate to) {
@@ -59,7 +60,7 @@ public class CalendarSlotFinder {
                 specialEventRepository.findByAcademicYear(academicYear),
                 sickLeaveRepository.findAll(),
                 GenerationGrid.rooms(classroomRepository.findAll()),
-                globalLunch);
+                globalLunch, LocalDateTime.now(clock));
     }
 
     public static int weekCap(StudyGroup group) {
@@ -145,6 +146,7 @@ public class CalendarSlotFinder {
     }
 
     public static final class Calendar {
+        private final LocalDateTime now;
         private final int academicYear;
         private final LocalDate from;
         private final LocalDate to;
@@ -157,7 +159,8 @@ public class CalendarSlotFinder {
 
         Calendar(int academicYear, LocalDate from, LocalDate to, List<Schedule> schedules,
                  List<LessonInstance> instances, List<SpecialEvent> events, List<SickLeave> sickLeaves,
-                 List<GenerationGrid.Room> rooms, LocalTime[] globalLunch) {
+                 List<GenerationGrid.Room> rooms, LocalTime[] globalLunch, LocalDateTime now) {
+            this.now = now;
             this.academicYear = academicYear;
             this.from = from;
             this.to = to;
@@ -350,7 +353,6 @@ public class CalendarSlotFinder {
             String discipline = load.getDiscipline() != null ? load.getDiscipline().getName() : null;
             int weekCap = weekCap(group);
             LocalTime[] lunch = lunchFor(group);
-            LocalDateTime now = LocalDateTime.now();
 
             LocalDate start = req.from().isBefore(from) ? from : req.from();
             LocalDate end = req.to().isAfter(to) ? to : req.to();

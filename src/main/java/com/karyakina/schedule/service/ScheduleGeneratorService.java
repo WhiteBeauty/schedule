@@ -135,6 +135,18 @@ public class ScheduleGeneratorService {
                 session.getBaseFingerprint() != null && session.getBaseFingerprint() != inputFingerprint(session, existing), draftVersion(session));
     }
 
+    @Transactional
+    public boolean discardDraft(String id) {
+        writeLock.holdUntilCommit();
+        var session = sessionStore.find(id).orElse(null);
+        if (session == null) return true;
+        synchronized (session) {
+            if (session.isPersisted() || !session.isUserDraft()) return false;
+            sessionStore.drop(id);
+            return true;
+        }
+    }
+
     public void forget(String sessionId) {
         sessionStore.drop(sessionId);
     }
@@ -820,13 +832,7 @@ public class ScheduleGeneratorService {
     }
 
     public static boolean isPracticeOrDriving(String disciplineName) {
-        if (disciplineName == null) return false;
-        String normalized = disciplineName.trim().toLowerCase(Locale.ROOT).replace('ё', 'е');
-        if (normalized.contains("вождение")) return true;
-        if (normalized.matches("^(пп|уп)[\\s.].*") || normalized.matches("^(пп|уп)\\d.*")) return true;
-        if (normalized.equals("уп") || normalized.equals("пп")) return true;
-        if (normalized.equals("вкр") || normalized.equals("гиа") || normalized.equals("пдп")) return true;
-        return normalized.contains("дем") && normalized.contains("экз");
+        return com.karyakina.schedule.domain.SpecialEvent.Type.forBlockDiscipline(disciplineName) != null;
     }
 
     private void checkGridCapacity(SolverInput input,

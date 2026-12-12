@@ -34,6 +34,7 @@
             .gen-avail-count { font-weight:400; font-size:0.8rem; color:var(--muted); }
             .gen-avail-legend { display:flex; flex-wrap:wrap; gap:0.35rem 1rem; font-size:0.78rem; color:var(--muted); margin:0.6rem 0; align-items:center; }
             .gen-avail-table td { padding:6px 10px; white-space:nowrap; }
+            .gen-avail-table th, .gen-avail-table td.gen-avail-cap, .gen-avail-table td.gen-avail-summary { white-space:normal; }
             .gen-avail-table td.gen-avail-name { white-space:normal; min-width:150px; font-weight:600; }
             .gen-avail-group { display:inline-flex; gap:3px; }
             .gen-toggle { min-width:2.1rem; padding:0.2rem 0.35rem; border:1px solid var(--border); border-radius:var(--radius-mini); background:var(--card); color:var(--text); font:inherit; font-size:0.78rem; cursor:pointer; line-height:1.2; }
@@ -95,6 +96,7 @@
 
         <div class="card" id="genResultCard" style="display:none; margin-bottom:1.5rem;">
             <div class="card-header"><span class="card-title">Автосоставление расписания</span></div>
+            <p id="draftLifetime" class="page-heading-sub">Черновик доступен 12 часов с последнего открытия или изменения и до перезапуска приложения. После публикации пары остаются в расписании.</p>
             <section id="genComparison" aria-live="polite"></section>
             <div id="genSummary" style="margin-bottom:0.75rem;"></div>
             <div id="genIssues" style="margin-bottom:0.75rem;"></div>
@@ -112,6 +114,7 @@
             </div>
             <div style="display:flex; gap:0.5rem;">
                 <button class="btn btn-sm btn-primary" id="genCommitBtn" type="button">Сохранить в расписание</button>
+                <button class="btn btn-sm btn-danger" type="button" id="genDiscardBtn">Удалить черновик</button>
                 <button class="btn btn-sm btn-secondary" type="button" id="genHideBtn"
                         title="Несохранённый черновик потом можно открыть кнопкой «Черновик» вверху">Скрыть</button>
             </div>

@@ -37,6 +37,7 @@ public class Schedule {
 
     private java.time.LocalDate rescheduledFromDate;
 
+    @Column(length = 1000)
     private String rescheduledReason;
 
     private Long specialEventId;

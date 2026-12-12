@@ -32,16 +32,16 @@
                     </label>
                     <label id="seDisciplineWrap" style="display:block; margin-bottom:0.75rem;">
                         Предмет (для экзамена)
-                        <select id="seDiscipline" style="width:100%; margin-top:0.25rem;"><option value="">—</option></select>
+                        <select id="seDiscipline" onchange="fillEventLoads()" style="width:100%; margin-top:0.25rem;"><option value="">—</option></select>
                     </label>
                     <label id="seLoadWrap" style="display:none; margin-bottom:0.75rem;">
-                        Нагрузка практики/вождения из тарификации (необязательно)
+                        Преподаватель и нагрузка
                         <select id="seLoad" style="width:100%; margin-top:0.25rem;"><option value="">—</option></select>
                     </label>
                     <div style="display:flex; gap:0.75rem;">
                         <label style="flex:1;">
                             <span id="seStartLabel">Дата</span>
-                            <input type="date" id="seStartDate" style="width:100%; margin-top:0.25rem;">
+                            <input type="date" id="seStartDate" onchange="onSeGroupChange()" style="width:100%; margin-top:0.25rem;">
                         </label>
                         <label id="seEndWrap" style="flex:1; display:none;">
                             Дата окончания
@@ -103,6 +103,8 @@
 
         <script th:inline="none">
             let seGroupsLoaded = false;
+            let eventLoads = [];
+            let eventGroupRequest = 0;
 
             function openSpecialEventModal() {
                 document.getElementById('seResult').innerHTML = '';
@@ -114,9 +116,12 @@
                         (groups || []).forEach(g => gSel.add(new Option(
                             g.name + (g.course ? ' (' + g.course + ' курс)' : ''), g.id)));
                         seGroupsLoaded = true;
-                        return onSeGroupChange();
-                    }).catch(() => {});
+                    });
                 }
+                loaded = loaded.then(onSeGroupChange).catch(() => {
+                    document.getElementById('seResult').textContent = 'Не удалось загрузить группы.';
+                    document.getElementById('seSubmitBtn').disabled = true;
+                });
                 onSeTypeChange();
                 document.getElementById('specialEventModal').classList.add('active');
                 return loaded;
@@ -130,28 +135,65 @@
                     }
                     if (presetGroupId) {
                         document.getElementById('seGroup').value = presetGroupId;
-                        return onSeGroupChange();
                     }
+                    return onSeGroupChange();
                 });
             }
 
-            function onSeGroupChange() {
+            async function onSeGroupChange() {
+                const request = ++eventGroupRequest;
                 const groupId = document.getElementById('seGroup').value;
-                const dSel = document.getElementById('seDiscipline');
-                if (!groupId) {
-                    dSel.innerHTML = '<option value="">—</option>';
-                    return Promise.resolve();
+                const year = eventAcademicYear();
+                const discipline = document.getElementById('seDiscipline');
+                const selected = discipline.value;
+                const result = document.getElementById('seResult');
+                const submit = document.getElementById('seSubmitBtn');
+                submit.disabled = true;
+                eventLoads = [];
+                discipline.replaceChildren(new Option('—', ''));
+                fillEventLoads();
+                if (!groupId) return;
+                try {
+                    const [rows, subjects] = await Promise.all([
+                        '/api/special-events/loads?' + new URLSearchParams({groupId, academicYear:year}),
+                        '/api/disciplines?' + new URLSearchParams({groupId})
+                    ].map(async url => {
+                        const response = await fetch(url);
+                        if (!response.ok) throw Error();
+                        return response.json();
+                    }));
+                    if (request !== eventGroupRequest) return;
+                    eventLoads = rows;
+                    for (const item of subjects) discipline.add(new Option(item.name, item.id));
+                    if (subjects.some(item => String(item.id) === selected)) discipline.value = selected;
+                    fillEventLoads();
+                    result.textContent = '';
+                    submit.disabled = false;
+                } catch {
+                    if (request === eventGroupRequest) result.textContent = 'Не удалось загрузить нагрузки группы. Откройте форму повторно.';
                 }
-                dSel.innerHTML = '<option value="">Загрузка…</option>';
-                return fetch('/api/disciplines?groupId=' + encodeURIComponent(groupId))
-                    .then(r => r.json())
-                    .then(disciplines => {
-                        dSel.innerHTML = '<option value="">—</option>';
-                        (disciplines || []).forEach(d => dSel.add(new Option(d.name, d.id)));
-                    })
-                    .catch(() => {
-                        dSel.innerHTML = '<option value="">—</option>';
-                    });
+            }
+
+            function eventAcademicYear() {
+                const date = document.getElementById('seStartDate').value;
+                if (!date) return resolveAcademicYearForSpecialEvent();
+                return Number(date.slice(0, 4)) - (Number(date.slice(5, 7)) < 7 ? 1 : 0);
+            }
+
+            function fillEventLoads() {
+                const field = document.getElementById('seLoad');
+                const previous = field.value;
+                const type = document.getElementById('seType').value;
+                const subject = document.getElementById('seDiscipline').value;
+                const date = document.getElementById('seStartDate').value;
+                const month = Number(date.slice(5, 7));
+                const choices = eventLoads.filter(row =>
+                    (type === 'EXAM' ? String(row.disciplineId) === subject : row.blockType === type)
+                    && (!date || (month >= 7 ? row.firstSemesterHours : row.secondSemesterHours) > 0));
+                field.replaceChildren(new Option('Только в календаре группы', ''));
+                for (const row of choices) field.add(new Option(row.teacher + ' · ' + row.discipline, row.id));
+                if (choices.some(row => String(row.id) === previous)) field.value = previous;
+                else if (choices.length === 1) field.value = choices[0].id;
             }
 
             function closeSpecialEventModal() {
@@ -162,7 +204,8 @@
                 const type = document.getElementById('seType').value;
                 const isExam = type === 'EXAM';
                 document.getElementById('seDisciplineWrap').style.display = isExam ? 'block' : 'none';
-                document.getElementById('seLoadWrap').style.display = isExam ? 'none' : 'block';
+                document.getElementById('seLoadWrap').style.display = 'block';
+                fillEventLoads();
                 document.getElementById('seEndWrap').style.display = isExam ? 'none' : 'block';
                 document.getElementById('seStartLabel').textContent = isExam ? 'Дата экзамена' : 'Дата начала';
                 if (isExam) {
@@ -189,7 +232,8 @@
             async function submitSpecialEvent() {
                 const type = document.getElementById('seType').value;
                 const groupId = document.getElementById('seGroup').value;
-                const disciplineId = document.getElementById('seDiscipline').value || null;
+                const disciplineId = type === 'EXAM' ? document.getElementById('seDiscipline').value : null;
+                const teacherLoadId = document.getElementById('seLoad').value;
                 const startDate = document.getElementById('seStartDate').value;
                 const endDate = document.getElementById('seEndDate').value || startDate;
                 const resultEl = document.getElementById('seResult');
@@ -215,8 +259,9 @@
                         body: JSON.stringify({
                             type, groupId: Number(groupId),
                             disciplineId: disciplineId ? Number(disciplineId) : null,
+                            teacherLoadId: teacherLoadId ? Number(teacherLoadId) : null,
                             startDate, endDate,
-                            academicYear: resolveAcademicYearForSpecialEvent()
+                            academicYear: eventAcademicYear()
                         })
                     });
                     const body = await res.json();

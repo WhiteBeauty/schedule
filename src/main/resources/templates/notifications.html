@@ -19,6 +19,7 @@
             padding: 16px 20px; margin-bottom: 12px;
             transition: opacity 0.2s ease, transform 0.2s ease;
         }
+        .notice-icon { float: left; margin-right: 12px; padding: 7px; display: inline-flex; color: var(--color-primary); background: var(--color-bg); border-radius: 8px; }
         .notif-card.unread { border-left: 4px solid var(--color-primary); }
         .notif-card.removing { opacity: 0; transform: translateX(12px); }
         .notif-title { font-weight: 600; margin-bottom: 4px; }
@@ -28,13 +29,17 @@
         .notif-mark-btn { margin-top: 12px; }
     </style>
 
-    <p class="page-heading-sub" style="margin:0;">Заявки на замену и системные сообщения модуля форс-мажоров и импорта.</p>
+    <p class="page-heading-sub" style="margin:0;">Изменения расписания, заявки на замену и сообщения диспетчера.</p>
 
     <div class="segmented" style="width:fit-content;">
         <button type="button" class="active" id="tabUnread" onclick="switchTab('unread')">Непрочитанные</button>
         <button type="button" id="tabAll" onclick="switchTab('all')">Все</button>
     </div>
 
+    <template id="notice-calendar"><span th:replace="~{fragments/icons :: calendar}"></span></template>
+    <template id="notice-users"><span th:replace="~{fragments/icons :: users}"></span></template>
+    <template id="notice-alert"><span th:replace="~{fragments/icons :: alert-triangle}"></span></template>
+    <template id="notice-info"><span th:replace="~{fragments/icons :: info}"></span></template>
     <div id="list"><span class="skeleton skeleton-row"></span></div>
 
     <script th:inline="javascript">
@@ -95,6 +100,12 @@
                 '<div class="notif-time">' + formatDate(n.createdAt) + '</div>' +
                 actions + markBtn;
 
+            const symbol = n.type.startsWith('SUBSTITUTION') ? 'users' : n.type === 'SCHEDULE_CHANGED' ? 'calendar'
+                : ['SCHEDULE_CONFLICT','SICK_LEAVE','PACE_ADJUSTMENT_SUGGESTED'].includes(n.type) ? 'alert' : 'info';
+            const icon = document.createElement('span');
+            icon.className = 'notice-icon'; icon.setAttribute('aria-hidden', 'true');
+            icon.append(document.getElementById('notice-' + symbol).content.cloneNode(true));
+            card.prepend(icon);
             return card;
         }
 
@@ -107,6 +118,7 @@
                     return;
                 }
                 const item = allItems.find(n => n.id === id);
+                document.dispatchEvent(new Event("notifications-updated"));
                 if (item) item.isRead = true;
 
                 const card = list.querySelector('[data-id="' + id + '"]');
@@ -132,6 +144,7 @@
                     return;
                 }
                 allItems.forEach(n => n.isRead = true);
+                document.dispatchEvent(new Event("notifications-updated"));
                 render();
                 const badge = document.getElementById('bellBadge');
                 if (badge) badge.style.display = 'none';

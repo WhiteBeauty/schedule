@@ -40,7 +40,9 @@ public class MonthScheduleService {
                                      Long teacherId, Long groupId, boolean withCancelled) {
         int year = academicYear != null ? academicYear : AcademicYearUtil.academicYearOf(from);
 
-        List<Schedule> schedules = scheduleRepository.findByAcademicYear(year).stream()
+        List<Schedule> yearRows = teacherId == null ? scheduleRepository.findByAcademicYear(year)
+                : scheduleRepository.findForTeacherCalendar(year, teacherId, from, to);
+        List<Schedule> schedules = yearRows.stream()
                 .filter(s -> s.getTeacherLoad() != null && s.getTeacherLoad().getGroup() != null
                         && s.getTeacherLoad().getDiscipline() != null)
                 .filter(s -> groupId == null || s.getTeacherLoad().getGroup().getId().equals(groupId))
@@ -58,7 +60,7 @@ public class MonthScheduleService {
                 .toList();
 
         List<MonthLessonDto> result = new ArrayList<>();
-        Set<Long> teacherGroups = new HashSet<>();
+
         for (LocalDate date = from; !date.isAfter(to); date = date.plusDays(1)) {
             if (AcademicYearUtil.isVacation(date)) continue;
             int semester = AcademicYearUtil.semesterOfDate(date);
@@ -86,7 +88,7 @@ public class MonthScheduleService {
                 if (teacherId != null && !teacherId.equals(originalTeacherId) && !teacherId.equals(actualTeacherId)) {
                     continue;
                 }
-                if (teacherId != null) teacherGroups.add(load.getGroup().getId());
+
 
                 int pairIdx = GenerationGrid.pairIndex(s.getStartTime());
                 result.add(new MonthLessonDto(
@@ -109,13 +111,17 @@ public class MonthScheduleService {
                         actualTeacherId,
                         pairIdx >= 0 ? pairIdx + 1 : null,
                         load.getLessonType(),
-                        s.getRescheduledFromDate()));
+                        s.getRescheduledFromDate(),
+                        instance != null && instance.getTeacherLoad() != null ? instance.getTeacherLoad().getId() : load.getId(),
+                        instance != null && instance.getDurationHours() != null ? instance.getDurationHours() : HourAccountingService.pairHours(s),
+                        instance != null && LessonInstanceService.isCredited(instance)));
             }
         }
         result.sort(Comparator.comparing(MonthLessonDto::date).thenComparing(MonthLessonDto::startTime));
 
         List<MonthEventDto> eventDtos = events.stream()
-                .filter(e -> teacherId == null || teacherGroups.contains(e.getGroup().getId()))
+                .filter(e -> teacherId == null || (e.getTeacherLoad() != null && e.getTeacherLoad().getTeacher() != null
+                        && teacherId.equals(e.getTeacherLoad().getTeacher().getId())))
                 .map(e -> new MonthEventDto(
                         e.getId(),
                         e.getType().name(),
@@ -124,7 +130,8 @@ public class MonthScheduleService {
                         e.getGroup().getName(),
                         e.getDiscipline() != null ? e.getDiscipline().getName() : null,
                         e.getStartDate(),
-                        e.getEndDate()))
+                        e.getEndDate(),
+                        e.getTeacherLoad() == null || e.getTeacherLoad().getTeacher() == null ? null : e.getTeacherLoad().getTeacher().getId()))
                 .toList();
 
         return new MonthScheduleDto(result, eventDtos);

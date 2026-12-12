@@ -12,6 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -30,9 +31,22 @@ public class SpecialEventService {
     private final LessonInstanceRepository lessonInstanceRepository;
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
     private final ScheduleWriteLock writeLock;
+    private final NotificationService notifications;
     private final CalendarSlotFinder slotFinder;
     private final HoursRecalculationService hoursRecalculationService;
     private final SubstitutionRequestRepository substitutionRequestRepository;
+
+    public record LoadOption(Long id, Long disciplineId, String discipline, String teacher, SpecialEvent.Type blockType,
+                             int firstSemesterHours, int secondSemesterHours) {}
+
+    @Transactional(readOnly = true)
+    public List<LoadOption> loadOptions(Long groupId, int year) {
+        return loadRepository.findByGroupId(groupId).stream()
+                .filter(l -> Integer.valueOf(year).equals(l.getAcademicYear()) && l.getTeacher() != null && !Boolean.TRUE.equals(l.getOverload()))
+                .map(l -> new LoadOption(l.getId(), l.getDiscipline().getId(), l.getDiscipline().getName(), l.getTeacher().getFullName(),
+                        SpecialEvent.Type.forBlockDiscipline(l.getDiscipline().getName()), l.getFirstSemesterHours(), l.getSecondSemesterHours()))
+                .sorted(java.util.Comparator.comparing(LoadOption::discipline).thenComparing(LoadOption::teacher)).toList();
+    }
 
     @Transactional
     public SpecialEventDtos.Result assignEvent(SpecialEvent.Type type, Long groupId, Long disciplineId,
@@ -44,7 +58,23 @@ public class SpecialEventService {
         StudyGroup group = groupRepository.findById(groupId)
                 .orElseThrow(() -> new IllegalArgumentException("Группа не найдена: " + groupId));
         Discipline discipline = disciplineId != null ? disciplineRepository.findById(disciplineId).orElse(null) : null;
-        TeacherLoad ownLoad = teacherLoadId != null ? loadRepository.findById(teacherLoadId).orElse(null) : null;
+        TeacherLoad ownLoad = teacherLoadId == null ? null : loadRepository.findById(teacherLoadId)
+                .orElseThrow(() -> new IllegalArgumentException("Выбранная нагрузка не найдена"));
+        if (ownLoad != null) {
+            int term = AcademicYearUtil.semesterOfDate(startDate);
+            if (!groupId.equals(ownLoad.getGroup().getId()) || !academicYear.equals(ownLoad.getAcademicYear())
+                    || academicYear != AcademicYearUtil.academicYearOf(startDate) || academicYear != AcademicYearUtil.academicYearOf(endDate)
+                    || term == 0 || term != AcademicYearUtil.semesterOfDate(endDate)) {
+                throw new IllegalArgumentException("Проверьте группу, учебный год и семестр выбранной нагрузки");
+            }
+            if ((term == 1 ? ownLoad.getFirstSemesterHours() : ownLoad.getSecondSemesterHours()) <= 0) {
+                throw new IllegalArgumentException("У выбранной нагрузки нет часов в этом семестре");
+            }
+            if (disciplineId != null && !disciplineId.equals(ownLoad.getDiscipline().getId())) {
+                throw new IllegalArgumentException("Выбранная нагрузка относится к другой дисциплине");
+            }
+            discipline = ownLoad.getDiscipline();
+        }
 
         List<SpecialEvent> groupEvents = specialEventRepository.findByGroupIdAndAcademicYear(groupId, academicYear);
         SpecialEvent overlapping = groupEvents.stream()
@@ -186,7 +216,7 @@ public class SpecialEventService {
                         .academicYear(academicYear)
                         .semester(semester)
                         .rescheduledFromDate(currentDate)
-                        .rescheduledReason(event.getNote())
+                        .rescheduledReason(typeLabel(event.getType()))
                         .specialEventId(event.getId())
                         .build());
                 calendar.occupy(slot, load, teacherId, movedRow.getId());
@@ -195,6 +225,7 @@ public class SpecialEventService {
                             + (slot.pairIdx() + 1) + "-я пара, без окна у группы поставить не удалось.");
                 }
 
+                notifyEventMove(movedRow, currentDate, s.getStartTime(), slot.date(), event);
                 moved.add(SpecialEventDtos.MovedPair.builder()
                         .scheduleId(movedRow.getId())
                         .teacherLoadId(load.getId())
@@ -321,12 +352,22 @@ public class SpecialEventService {
                 .academicYear(academicYear)
                 .semester(semester == 0 ? null : semester)
                 .rescheduledFromDate(source.getOriginalDate())
-                .rescheduledReason(event.getNote())
+                .rescheduledReason(typeLabel(event.getType()))
                 .specialEventId(event.getId())
                 .build());
 
+        notifyEventMove(schedule, source.getOriginalDate(), source.getOriginalStartTime(), toDate, event);
         unresolvedRescheduleRepository.delete(source);
         return schedule;
+    }
+
+    private void notifyEventMove(Schedule row, LocalDate before, LocalTime start, LocalDate after, SpecialEvent event) {
+        TeacherLoad load = row.getTeacherLoad();
+        if (load.getTeacher() == null) return;
+        notifications.notifyTeacher(load.getTeacher(), com.karyakina.schedule.domain.Notification.Type.SCHEDULE_CHANGED, "Перенос занятия",
+                load.getDiscipline().getName() + " · " + load.getGroup().getName() + ". Было " + before + (start == null ? "" : " " + start)
+                + ". Стало " + after + " " + row.getStartTime() + ", ауд. " + row.getClassroom()
+                + ". Причина — " + typeLabel(event.getType()) + (event.getNote() == null ? "" : ". " + event.getNote()), null, "/schedule", false);
     }
 
     public List<SpecialEvent> findForGroup(Long groupId, Integer academicYear) {

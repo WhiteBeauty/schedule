@@ -13,6 +13,10 @@ import com.karyakina.schedule.repository.SpecialEventRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Propagation;
@@ -26,6 +30,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.concurrent.locks.ReentrantLock;
 
 @Service
@@ -44,6 +49,12 @@ public class ScheduleService {
     private final ScheduleWriteLock writeLock;
     private final java.time.Clock clock;
     private final MonthScheduleService calendar;
+    private final HoursRecalculationService recalculation;
+    private final TaskScheduler taskScheduler;
+
+    @Value("${app.auto-deduct-cron:0 */15 6-23 * * *}")
+    private String autoDeductCron;
+
     private final ReentrantLock deductLock = new ReentrantLock();
 
     public List<Schedule> findByYear(Integer year) {
@@ -310,45 +321,55 @@ public class ScheduleService {
         LocalDate from = AcademicYearUtil.semesterStart(1, academicYear);
         LocalDate last = AcademicYearUtil.semesterEnd(2, academicYear);
         LocalDate until = today.isBefore(last) ? today : last;
+        if (until.isBefore(from)) return;
+        var schedules = scheduleRepository.findByAcademicYear(academicYear).stream().collect(Collectors.groupingBy(Schedule::getDayOfWeek));
+        if (schedules.isEmpty()) return;
+        var events = specialEventRepository.findByAcademicYear(academicYear);
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
 
         int confirmed = 0;
         int cancelled = 0;
         int failedDays = 0;
+        var credits = new java.util.HashMap<Integer, java.util.Set<Long>>();
         for (LocalDate date = from; !date.isAfter(until); date = date.plusDays(1)) {
             if (AcademicYearUtil.isVacation(date)) continue;
             LocalDate day = date;
+            List<Schedule> slots = schedules.get(day.getDayOfWeek());
+            if (slots == null) continue;
             try {
-                DayResult result = tx.execute(status -> deductDay(day, academicYear, now));
+                DayResult result = tx.execute(status -> deductDay(day, academicYear, now, slots, events));
                 if (result != null) {
                     confirmed += result.confirmed();
                     cancelled += result.cancelled();
+                    credits.computeIfAbsent(AcademicYearUtil.semesterOfDate(day), key -> new java.util.HashSet<>()).addAll(result.credited());
                 }
             } catch (Exception e) {
                 failedDays++;
                 log.error("Автосписание за {} не выполнено", day, e);
             }
         }
+        credits.forEach((term, ids) -> recalculation.afterHoursCredited(academicYear, term, ids));
         if (confirmed > 0 || cancelled > 0 || failedDays > 0) {
             log.info("Автосписание (год {}, семестр {}, с {} по {}): вычитано пар {}, отменено {}, дней с ошибкой {}",
                     academicYear, semester, from, today, confirmed, cancelled, failedDays);
         }
     }
 
-    private record DayResult(int confirmed, int cancelled) {
+    private record DayResult(int confirmed, int cancelled, java.util.Set<Long> credited) {
     }
 
-    private DayResult deductDay(LocalDate date, Integer academicYear, java.time.LocalDateTime now) {
-        List<SpecialEvent> events = specialEventRepository.findByAcademicYear(academicYear);
+    private DayResult deductDay(LocalDate date, Integer academicYear, java.time.LocalDateTime now,
+                                List<Schedule> slots, List<SpecialEvent> events) {
+        var credited = new java.util.HashSet<Long>();
         int confirmed = 0;
         int cancelled = 0;
-        List<LessonInstance> instances = lessonInstanceService.generateInstancesForDate(date, academicYear);
+        List<LessonInstance> instances = lessonInstanceService.generateInstancesForDate(date, academicYear, slots);
 
         for (LessonInstance instance : instances) {
             if (instance.getSchedule() == null || instance.getSchedule().getEndTime() == null) continue;
             if (!LessonInstanceService.hasEnded(instance, now)) continue;
             if (instance.getStatus() == LessonInstance.Status.REPLACED && instance.getConfirmedAt() == null) {
-                lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct");
+                credited.add(lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct").getTeacherLoad().getId());
                 confirmed++;
                 continue;
             }
@@ -369,10 +390,10 @@ public class ScheduleService {
                 cancelled++;
                 continue;
             }
-            lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct");
+            credited.add(lessonInstanceService.confirmInstance(instance.getId(), "system:auto-deduct").getTeacherLoad().getId());
             confirmed++;
         }
-        return new DayResult(confirmed, cancelled);
+        return new DayResult(confirmed, cancelled, credited);
     }
 
     private static SpecialEvent eventOn(List<SpecialEvent> events, LessonInstance instance, LocalDate date) {
@@ -388,6 +409,13 @@ public class ScheduleService {
         return null;
     }
 
+    @EventListener(ApplicationReadyEvent.class)
+    public void catchUpOnStartup() {
+        if (!Scheduled.CRON_DISABLED.equals(autoDeductCron)) {
+            taskScheduler.schedule(this::scheduledAutoDeduct, clock.instant());
+        }
+    }
+
     @Scheduled(cron = "${app.auto-deduct-cron:0 */15 6-23 * * *}")
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void scheduledAutoDeduct() {
@@ -398,7 +426,7 @@ public class ScheduleService {
         }
         try {
             log.info("Running scheduled auto-deduct hours...");
-            writeLock.runExclusive(() -> deductLocked(com.karyakina.schedule.util.AcademicYearUtil.getCurrentAcademicYearStart()));
+            writeLock.runExclusive(() -> deductLocked(AcademicYearUtil.academicYearOf(LocalDate.now(clock))));
             log.info("Auto-deduct completed successfully");
         } catch (Exception e) {
             log.error("Error during auto-deduct: {}", e.getMessage(), e);

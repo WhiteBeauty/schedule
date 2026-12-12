@@ -1,302 +1,316 @@
 package com.karyakina.schedule.service;
 
-import com.karyakina.schedule.dto.MonthLessonDto;
 import com.karyakina.schedule.domain.StudyGroup;
+import com.karyakina.schedule.dto.MonthEventDto;
+import com.karyakina.schedule.dto.MonthLessonDto;
 import com.karyakina.schedule.repository.StudyGroupRepository;
 import com.karyakina.schedule.service.generator.GenerationGrid;
+import com.karyakina.schedule.util.AcademicYearUtil;
 import lombok.RequiredArgsConstructor;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.springframework.stereotype.Service;
 
+import java.awt.font.FontRenderContext;
+import java.awt.font.LineBreakMeasurer;
+import java.awt.font.TextAttribute;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.text.AttributedString;
+import java.time.DayOfWeek;
 import java.time.LocalDate;
-import java.time.temporal.WeekFields;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAdjusters;
 import java.util.*;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
 public class ScheduleExportService {
 
+    private static final int GROUPS_PER_SHEET = 7;
+    private static final String FONT = "Times New Roman";
+    private static final short BODY_POINTS = 10;
+    private static final FontRenderContext FONT_CONTEXT = new FontRenderContext(null, true, true);
+    private static final DateTimeFormatter SHORT_DATE = DateTimeFormatter.ofPattern("dd.MM");
+    private static final DateTimeFormatter FULL_DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy");
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
+    private static final Comparator<TimeSlot> SLOT_ORDER = Comparator.comparing(TimeSlot::start).thenComparing(TimeSlot::end);
+
     private final StudyGroupRepository groupRepository;
     private final MonthScheduleService calendar;
 
-    private static final String[] MONTH_GENITIVE = {
-            "", "января", "февраля", "марта", "апреля", "мая", "июня",
-            "июля", "августа", "сентября", "октября", "ноября", "декабря"
-    };
+    private record TimeSlot(LocalTime start, LocalTime end) {
+        private static TimeSlot of(MonthLessonDto lesson) {
+            return new TimeSlot(LocalTime.parse(lesson.startTime()), LocalTime.parse(lesson.endTime()));
+        }
+    }
 
     public byte[] exportMonth(int academicYear, int month, String orgName, String directorName) throws IOException {
-        LocalDate monthStart = LocalDate.of(month >= 9 ? academicYear : academicYear + 1, month, 1);
-        LocalDate monthEnd = monthStart.withDayOfMonth(monthStart.lengthOfMonth());
+        var period = AcademicYearUtil.monthOf(academicYear, month);
+        LocalDate monthStart = period.atDay(1);
+        LocalDate monthEnd = period.atEndOfMonth();
+        var schedule = calendar.getRange(monthStart, monthEnd, academicYear, null, null, false);
 
-        List<StudyGroup> groups = new ArrayList<>(groupRepository.findAll());
-        groups.sort(Comparator.comparing(StudyGroup::getName, Comparator.nullsLast(String::compareTo)));
-
-        Map<String, MonthLessonDto> lessons = new HashMap<>();
-        for (var lesson : calendar.getRange(monthStart, monthEnd, academicYear, null, null, false).lessons()) {
-            if (lesson.pairNumber() != null) lessons.put(lesson.date() + "|" + lesson.groupId() + "|" + lesson.pairNumber(), lesson);
+        var lessonsByDate = schedule.lessons().stream().collect(Collectors.groupingBy(MonthLessonDto::date));
+        Map<LocalDate, List<MonthEventDto>> eventsByDate = new HashMap<>();
+        for (var event : schedule.events()) {
+            LocalDate start = event.startDate().isBefore(monthStart) ? monthStart : event.startDate();
+            for (LocalDate day = start; !day.isAfter(event.endDate()) && !day.isAfter(monthEnd); day = day.plusDays(1)) {
+                if (AcademicYearUtil.isWorkDay(day)) eventsByDate.computeIfAbsent(day, key -> new ArrayList<>()).add(event);
+            }
         }
+        Set<Long> groupIds = new HashSet<>();
+        schedule.lessons().forEach(l -> groupIds.add(l.groupId()));
+        schedule.events().forEach(e -> groupIds.add(e.groupId()));
+        List<StudyGroup> groups = groupRepository.findAllById(groupIds).stream().sorted(Comparator.comparing(StudyGroup::getName)).toList();
 
-        try (XSSFWorkbook workbook = new XSSFWorkbook();
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-
-            Styles styles = new Styles(workbook);
-
-            LocalDate weekCursor = monthStart.with(WeekFields.ISO.getFirstDayOfWeek());
-            int sheetIndex = 0;
-            while (!weekCursor.isAfter(monthEnd)) {
-                LocalDate weekEnd = weekCursor.plusDays(6);
-                List<LocalDate> daysInMonth = new ArrayList<>();
-                for (LocalDate d = weekCursor; !d.isAfter(weekEnd); d = d.plusDays(1)) {
-                    if (!d.isBefore(monthStart) && !d.isAfter(monthEnd)
-                            && GenerationGrid.dayIndex(d.getDayOfWeek()) >= 0) {
-                        daysInMonth.add(d);
-                    }
+        try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            var styles = new Styles(workbook);
+            for (LocalDate week = monthStart.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)); !week.isAfter(monthEnd); week = week.plusWeeks(1)) {
+                List<LocalDate> days = new ArrayList<>();
+                Set<Long> weekGroupIds = new HashSet<>();
+                for (LocalDate date = week; !date.isAfter(week.plusDays(6)); date = date.plusDays(1)) {
+                    if (date.isBefore(monthStart) || date.isAfter(monthEnd)) continue;
+                    var lessons = lessonsByDate.getOrDefault(date, List.of());
+                    var events = eventsByDate.getOrDefault(date, List.of());
+                    if (AcademicYearUtil.isWorkDay(date) || !lessons.isEmpty() || !events.isEmpty()) days.add(date);
+                    lessons.forEach(l -> weekGroupIds.add(l.groupId()));
+                    events.forEach(e -> weekGroupIds.add(e.groupId()));
                 }
-                if (!daysInMonth.isEmpty()) {
-                    sheetIndex++;
-                    String sheetName = sheetTitle(daysInMonth, sheetIndex);
-                    Sheet sheet = workbook.createSheet(sheetName);
-                    buildWeekSheet(sheet, styles, daysInMonth, groups, lessons, monthStart.getYear(),
-                            orgName, directorName);
+                List<StudyGroup> weekGroups = groups.stream().filter(group -> weekGroupIds.contains(group.getId())).toList();
+                for (int first = 0; first < weekGroups.size(); first += GROUPS_PER_SHEET) {
+                    var sheetGroups = weekGroups.subList(first, Math.min(first + GROUPS_PER_SHEET, weekGroups.size()));
+                    String name = SHORT_DATE.format(days.getFirst());
+                    if (days.size() > 1) name += "–" + SHORT_DATE.format(days.getLast());
+                    if (first != 0) name += " (" + (first / GROUPS_PER_SHEET + 1) + ")";
+                    Sheet sheet = workbook.createSheet(name);
+                    buildWeek(sheet, styles, days, sheetGroups, lessonsByDate, eventsByDate, orgName, directorName);
                 }
-                weekCursor = weekCursor.plusWeeks(1);
             }
 
             if (workbook.getNumberOfSheets() == 0) {
-                Sheet sheet = workbook.createSheet("Нет данных");
-                sheet.createRow(0).createCell(0)
-                        .setCellValue("На " + MONTH_GENITIVE[month] + " " + academicYear + " г. расписание не найдено.");
+                Sheet sheet = workbook.createSheet("Нет занятий");
+                sheet.setDisplayGridlines(false);
+                sheet.setColumnWidth(0, 40 * 256);
+                textCell(sheet.createRow(0), 0, "Нет занятий за " + DateTimeFormatter.ofPattern("MM.yyyy").format(monthStart), styles.body);
+                sheet.setDefaultRowHeightInPoints(16);
+            }
+            workbook.write(output);
+            return output.toByteArray();
+        }
+    }
+
+    private void buildWeek(Sheet sheet, Styles styles, List<LocalDate> days, List<StudyGroup> groups,
+                           Map<LocalDate, List<MonthLessonDto>> lessons, Map<LocalDate, List<MonthEventDto>> events,
+                           String orgName, String directorName) {
+        int lastCol = 1 + groups.size() * 2;
+        sheet.setColumnWidth(0, 4 * 256);
+        sheet.setColumnWidth(1, 13 * 256);
+        for (int col = 2; col <= lastCol; col += 2) {
+            sheet.setColumnWidth(col, 18 * 256);
+            sheet.setColumnWidth(col + 1, 7 * 256);
+        }
+        sheet.setDisplayGridlines(false);
+        sheet.setDefaultRowHeightInPoints(15);
+        float fullWidth = 0;
+        for (int col = 0; col <= lastCol; col++) fullWidth += sheet.getColumnWidthInPixels(col);
+
+        int index = 0;
+        mergedLine(sheet, index++, lastCol, "РАСПИСАНИЕ ЗАНЯТИЙ", styles.title, 21);
+        if (orgName != null && !orgName.isBlank()) {
+            mergedLine(sheet, index++, lastCol, orgName.strip(), styles.period, rowHeight(orgName.strip(), fullWidth, false));
+        }
+        String range = FULL_DATE.format(days.getFirst());
+        if (days.size() > 1) range += " – " + FULL_DATE.format(days.getLast());
+        mergedLine(sheet, index++, lastCol, range, styles.period, 17);
+        if (directorName != null && !directorName.isBlank()) {
+            String approval = "Утверждаю   ______________   " + directorName.strip();
+            mergedLine(sheet, index++, lastCol, approval, styles.approval, rowHeight(approval, fullWidth, false));
+        }
+        Row header = sheet.createRow(index++);
+        setHeader(sheet, styles, header, groups);
+        int headersEnd = header.getRowNum();
+
+        Set<Long> groupIds = groups.stream().map(StudyGroup::getId).collect(Collectors.toSet());
+        for (LocalDate date : days) {
+            Row day = sheet.createRow(index++);
+            day.setHeightInPoints(17);
+            for (int col = 0; col <= lastCol; col++) day.createCell(col).setCellStyle(styles.day);
+            day.getCell(0).setCellValue(date);
+            sheet.addMergedRegion(new CellRangeAddress(day.getRowNum(), day.getRowNum(), 0, lastCol));
+
+            var dayEvents = events.getOrDefault(date, List.of()).stream().filter(e -> groupIds.contains(e.groupId()))
+                    .collect(Collectors.groupingBy(MonthEventDto::groupId));
+            if (!dayEvents.isEmpty()) {
+                Row blocks = sheet.createRow(index++);
+                float height = 15;
+                textCell(blocks, 0, "", styles.centered);
+                textCell(blocks, 1, "Блок", styles.centered);
+                for (int g = 0; g < groups.size(); g++) {
+                    int col = 2 + g * 2;
+                    String text = dayEvents.getOrDefault(groups.get(g).getId(), List.of()).stream().map(ScheduleExportService::eventName)
+                            .collect(Collectors.joining("\n"));
+                    textCell(blocks, col, text, styles.body);
+                    textCell(blocks, col + 1, "", styles.centered);
+                    height = Math.max(height, rowHeight(text, sheet.getColumnWidthInPixels(col), false));
+                }
+                blocks.setHeightInPoints(height);
             }
 
-            workbook.write(out);
-            return out.toByteArray();
-        }
-    }
-
-    private String sheetTitle(List<LocalDate> daysInMonth, int index) {
-        LocalDate first = daysInMonth.get(0);
-        LocalDate last = daysInMonth.get(daysInMonth.size() - 1);
-        String raw = pad(first.getDayOfMonth()) + "." + pad(first.getMonthValue()) + "-"
-                + pad(last.getDayOfMonth()) + "." + pad(last.getMonthValue());
-        return raw.length() > 31 ? ("Неделя " + index) : raw;
-    }
-
-    private String pad(int v) {
-        return v < 10 ? "0" + v : String.valueOf(v);
-    }
-
-    private void buildWeekSheet(Sheet sheet, Styles styles, List<LocalDate> days, List<StudyGroup> groups,
-                                Map<String, MonthLessonDto> lessons, int academicYear,
-                                String orgName, String directorName) {
-        int pairsPerDay = GenerationGrid.pairsPerDay();
-        int groupCols = groups.size() * 2;
-        int lastCol = 1 + groupCols;
-
-        int row = 0;
-
-        Row approveRow = sheet.createRow(row);
-        Cell approveCell = approveRow.createCell(Math.max(0, lastCol - 5));
-        approveCell.setCellValue("УТВЕРЖДАЮ\n"
-                + (orgName == null || orgName.isBlank() ? "и.о.директора" : "и.о.директора " + orgName) + "\n"
-                + "______________ / " + (directorName == null || directorName.isBlank() ? "___________" : directorName) + " /\n"
-                + "«___» ______________ " + academicYear + " г.");
-        approveCell.setCellStyle(styles.approveBlock);
-        sheet.addMergedRegion(new CellRangeAddress(row, row, Math.max(0, lastCol - 5), lastCol));
-        row += 3;
-
-        row = mergedTitleRow(sheet, styles, row, lastCol, "РАСПИСАНИЕ", styles.titleBig);
-        row = mergedTitleRow(sheet, styles, row, lastCol,
-                "занятий учебных групп" + (orgName == null || orgName.isBlank() ? "" : " " + orgName), styles.titleSmall);
-        LocalDate first = days.get(0);
-        LocalDate last = days.get(days.size() - 1);
-        row = mergedTitleRow(sheet, styles, row, lastCol, String.format("в период с «%d» %s по «%d» %s %d г.",
-                first.getDayOfMonth(), MONTH_GENITIVE[first.getMonthValue()],
-                last.getDayOfMonth(), MONTH_GENITIVE[last.getMonthValue()], last.getYear()), styles.titleSmall);
-        row++;
-
-        int headerTop = row;
-        int headerBottom = row + 2;
-        Row nameRow = sheet.createRow(headerTop);
-        Row courseRow = sheet.createRow(headerTop + 1);
-        Row labelRow = sheet.createRow(headerTop + 2);
-
-        headerCell(nameRow, 0, "День недели", styles.headerCell);
-        headerCell(nameRow, 1, "№ урока", styles.headerCell);
-        sheet.addMergedRegion(new CellRangeAddress(headerTop, headerBottom, 0, 0));
-        sheet.addMergedRegion(new CellRangeAddress(headerTop, headerBottom, 1, 1));
-        for (int r = headerTop; r <= headerBottom; r++) {
-            sheet.getRow(r);
+            var slots = new TreeMap<TimeSlot, List<MonthLessonDto>>(SLOT_ORDER);
+            for (var lesson : lessons.getOrDefault(date, List.of())) {
+                if (groupIds.contains(lesson.groupId())) slots.computeIfAbsent(TimeSlot.of(lesson), key -> new ArrayList<>()).add(lesson);
+            }
+            for (var slot : slots.entrySet()) {
+                Row row = sheet.createRow(index++);
+                TimeSlot time = slot.getKey();
+                int pairIdx = GenerationGrid.pairIndex(time.start());
+                if (pairIdx >= 0) {
+                    Cell number = row.createCell(0);
+                    number.setCellValue(pairIdx * 2 + 1);
+                    number.setCellStyle(styles.centered);
+                } else {
+                    textCell(row, 0, "", styles.centered);
+                }
+                textCell(row, 1, TIME.format(time.start()) + "–" + TIME.format(time.end()), styles.centered);
+                var byGroup = slot.getValue().stream().collect(Collectors.groupingBy(MonthLessonDto::groupId));
+                float height = 15;
+                for (int g = 0; g < groups.size(); g++) {
+                    var groupLessons = byGroup.getOrDefault(groups.get(g).getId(), List.of());
+                    int col = 2 + g * 2;
+                    String subjects = groupLessons.stream().map(MonthLessonDto::disciplineName).collect(Collectors.joining("\n"));
+                    String rooms = groupLessons.stream().map(l -> room(l.classroom())).collect(Collectors.joining("\n"));
+                    textCell(row, col, subjects, styles.body);
+                    textCell(row, col + 1, rooms, styles.centered);
+                    height = Math.max(height, rowHeight(subjects, sheet.getColumnWidthInPixels(col), false));
+                    height = Math.max(height, rowHeight(rooms, sheet.getColumnWidthInPixels(col + 1), false));
+                }
+                row.setHeightInPoints(height);
+            }
         }
 
+        sheet.createFreezePane(2, headersEnd + 1);
+        sheet.setFitToPage(true);
+        sheet.setHorizontallyCenter(true);
+        var print = sheet.getPrintSetup();
+        print.setLandscape(true);
+        print.setPaperSize(PrintSetup.A4_PAPERSIZE);
+        print.setFitWidth((short) 1);
+        print.setFitHeight((short) 0);
+        for (short side : new short[]{Sheet.LeftMargin, Sheet.RightMargin, Sheet.TopMargin, Sheet.BottomMargin}) {
+            sheet.setMargin(side, 0.25);
+        }
+        sheet.setRepeatingRows(new CellRangeAddress(0, headersEnd, -1, -1));
+        sheet.getWorkbook().setPrintArea(sheet.getWorkbook().getSheetIndex(sheet), 0, lastCol, 0, sheet.getLastRowNum());
+    }
+
+    private void setHeader(Sheet sheet, Styles styles, Row header, List<StudyGroup> groups) {
+        textCell(header, 0, "№", styles.header);
+        textCell(header, 1, "Время", styles.header);
+        float height = 24;
         for (int g = 0; g < groups.size(); g++) {
             StudyGroup group = groups.get(g);
+            String name = group.getCourse() == null ? group.getName() : group.getName() + "\n" + group.getCourse() + "-й курс";
             int col = 2 + g * 2;
-            headerCell(nameRow, col, group.getName(), styles.headerCell);
-            headerCell(nameRow, col + 1, "№ кабинета", styles.headerCell);
-            String courseText = group.getCourse() != null ? group.getCourse() + " курс" : "";
-            headerCell(courseRow, col, courseText, styles.headerCell);
-            sheet.addMergedRegion(new CellRangeAddress(headerTop + 1, headerTop + 1, col, col + 1));
-            headerCell(labelRow, col, "Учебная дисциплина, МДК", styles.headerCellSmall);
-            sheet.addMergedRegion(new CellRangeAddress(headerTop + 2, headerTop + 2, col, col + 1));
+            textCell(header, col, name, styles.header);
+            textCell(header, col + 1, "Каб.", styles.header);
+            height = Math.max(height, rowHeight(name, sheet.getColumnWidthInPixels(col), true));
         }
-        row = headerBottom + 1;
+        header.setHeightInPoints(height);
+    }
 
-        for (LocalDate date : days) {
-            int dayIdx = GenerationGrid.dayIndex(date.getDayOfWeek());
+    private static String room(String name) {
+        return name == null ? "" : name.strip().replaceFirst("(?iu)^(?:ауд(?:итория)?|каб(?:инет)?)\\.?\\s+(?:№\\s*)?(?=\\d)", "");
+    }
 
-            Row dateRow = sheet.createRow(row);
-            Cell dateCell = dateRow.createCell(0);
-            dateCell.setCellValue(GenerationGrid.dayName(dayIdx).toUpperCase() + "  "
-                    + pad(date.getDayOfMonth()) + "." + pad(date.getMonthValue()) + "."
-                    + date.getYear());
-            dateCell.setCellStyle(styles.dateCell);
-            sheet.addMergedRegion(new CellRangeAddress(row, row, 0, lastCol));
-            row++;
+    private static String eventName(MonthEventDto event) {
+        return event.disciplineName() == null ? event.typeLabel() : event.typeLabel() + " — " + event.disciplineName();
+    }
 
-            for (int pairIdx = 0; pairIdx < pairsPerDay; pairIdx++) {
-                Row lessonRow = sheet.createRow(row);
-                Cell lessonNumberCell = lessonRow.createCell(1);
-                lessonNumberCell.setCellValue(pairIdx * 2 + 1);
-                lessonNumberCell.setCellStyle(styles.dataCellCenter);
-
-                for (int g = 0; g < groups.size(); g++) {
-                    StudyGroup group = groups.get(g);
-                    int col = 2 + g * 2;
-                    MonthLessonDto found = lessons.get(date + "|" + group.getId() + "|" + (pairIdx + 1));
-                    Cell disciplineCell = lessonRow.createCell(col);
-                    Cell roomCell = lessonRow.createCell(col + 1);
-                    if (found != null) {
-                        disciplineCell.setCellValue(found.disciplineName());
-                        roomCell.setCellValue(found.classroom() == null ? "" : found.classroom());
-                    }
-                    disciplineCell.setCellStyle(styles.dataCell);
-                    roomCell.setCellStyle(styles.dataCellCenter);
-                }
-                row++;
+    private static float rowHeight(String text, float width, boolean bold) {
+        var font = new java.awt.Font(FONT, bold ? java.awt.Font.BOLD : java.awt.Font.PLAIN, BODY_POINTS)
+                .deriveFont(BODY_POINTS * 96f / 72);
+        int lines = 0;
+        for (String line : text.split("\\R", -1)) {
+            if (line.isEmpty()) { lines++; continue; }
+            var attributed = new AttributedString(line);
+            attributed.addAttribute(TextAttribute.FONT, font);
+            var wrapping = new LineBreakMeasurer(attributed.getIterator(), FONT_CONTEXT);
+            while (wrapping.getPosition() < line.length()) {
+                wrapping.nextLayout(Math.max(8, width * 0.9f - 8));
+                lines++;
             }
         }
-
-        sheet.setColumnWidth(0, 14 * 256);
-        sheet.setColumnWidth(1, 8 * 256);
-        for (int g = 0; g < groups.size(); g++) {
-            sheet.setColumnWidth(2 + g * 2, 20 * 256);
-            sheet.setColumnWidth(3 + g * 2, 9 * 256);
-        }
-        sheet.createFreezePane(2, headerBottom + 1);
-
-        sheet.setFitToPage(true);
-        PrintSetup printSetup = sheet.getPrintSetup();
-        printSetup.setLandscape(true);
-        printSetup.setFitWidth((short) 1);
-        printSetup.setFitHeight((short) 0);
-        printSetup.setPaperSize(PrintSetup.A3_PAPERSIZE);
-        sheet.setMargin(Sheet.LeftMargin, 0.3);
-        sheet.setMargin(Sheet.RightMargin, 0.3);
-        sheet.setMargin(Sheet.TopMargin, 0.4);
-        sheet.setMargin(Sheet.BottomMargin, 0.4);
-        sheet.setRepeatingRows(new CellRangeAddress(headerTop, headerBottom, -1, -1));
-
-        approveRow.setHeightInPoints(60);
-        for (int r = headerTop; r <= headerBottom; r++) {
-            Row headerRowRef = sheet.getRow(r);
-            if (headerRowRef != null) headerRowRef.setHeightInPoints(28);
-        }
-        for (int r = headerBottom + 1; r < sheet.getLastRowNum() + 1; r++) {
-            Row dataRowRef = sheet.getRow(r);
-            if (dataRowRef != null) dataRowRef.setHeightInPoints(42);
-        }
+        return Math.min(409, lines == 1 ? 15 : 5 + lines * 12.5f);
     }
 
-    private int mergedTitleRow(Sheet sheet, Styles styles, int row, int lastCol, String text, CellStyle style) {
-        Row r = sheet.createRow(row);
-        Cell c = r.createCell(0);
-        c.setCellValue(text);
-        c.setCellStyle(style);
-        if (lastCol > 0) {
-            sheet.addMergedRegion(new CellRangeAddress(row, row, 0, lastCol));
-        }
-        return row + 1;
+    private static void mergedLine(Sheet sheet, int index, int lastCol, String text, CellStyle style, float height) {
+        Row row = sheet.createRow(index);
+        row.setHeightInPoints(height);
+        textCell(row, 0, text, style);
+        sheet.addMergedRegion(new CellRangeAddress(index, index, 0, lastCol));
     }
 
-    private void headerCell(Row row, int col, String value, CellStyle style) {
-        Cell c = row.createCell(col);
-        c.setCellValue(value == null ? "" : value);
-        c.setCellStyle(style);
+    private static void textCell(Row row, int col, String text, CellStyle style) {
+        Cell cell = row.createCell(col);
+        cell.setCellValue(text);
+        cell.setCellStyle(style);
     }
 
-    private static final class Styles {
-        final CellStyle titleBig;
-        final CellStyle titleSmall;
-        final CellStyle approveBlock;
-        final CellStyle headerCell;
-        final CellStyle headerCellSmall;
-        final CellStyle dateCell;
-        final CellStyle dataCell;
-        final CellStyle dataCellCenter;
+    private static class Styles {
+        final CellStyle title;
+        final CellStyle period;
+        final CellStyle approval;
+        final CellStyle header;
+        final CellStyle day;
+        final CellStyle body;
+        final CellStyle centered;
 
-        Styles(Workbook wb) {
-            Font bold14 = wb.createFont();
-            bold14.setBold(true);
-            bold14.setFontHeightInPoints((short) 14);
+        Styles(XSSFWorkbook workbook) {
+            var normal = workbook.getFontAt(0);
+            normal.setFontName(FONT);
+            normal.setFontHeightInPoints(BODY_POINTS);
+            normal.setScheme(FontScheme.NONE);
+            var bold = workbook.createFont();
+            bold.setFontName(FONT);
+            bold.setFontHeightInPoints(BODY_POINTS);
+            bold.setBold(true);
+            var heading = workbook.createFont();
+            heading.setFontName(FONT);
+            heading.setFontHeightInPoints((short) 14);
+            heading.setBold(true);
 
-            Font bold11 = wb.createFont();
-            bold11.setBold(true);
-            bold11.setFontHeightInPoints((short) 11);
-
-            Font plain9 = wb.createFont();
-            plain9.setFontHeightInPoints((short) 9);
-
-            titleBig = wb.createCellStyle();
-            titleBig.setFont(bold14);
-            titleBig.setAlignment(HorizontalAlignment.CENTER);
-
-            titleSmall = wb.createCellStyle();
-            titleSmall.setFont(bold11);
-            titleSmall.setAlignment(HorizontalAlignment.CENTER);
-
-            approveBlock = wb.createCellStyle();
-            approveBlock.setFont(plain9);
-            approveBlock.setWrapText(true);
-            approveBlock.setAlignment(HorizontalAlignment.LEFT);
-
-            headerCell = wb.createCellStyle();
-            headerCell.setFont(bold11);
-            headerCell.setAlignment(HorizontalAlignment.CENTER);
-            headerCell.setVerticalAlignment(VerticalAlignment.CENTER);
-            headerCell.setWrapText(true);
-            setBorders(headerCell);
-
-            headerCellSmall = wb.createCellStyle();
-            headerCellSmall.setFont(plain9);
-            headerCellSmall.setAlignment(HorizontalAlignment.CENTER);
-            headerCellSmall.setWrapText(true);
-            setBorders(headerCellSmall);
-
-            dateCell = wb.createCellStyle();
-            dateCell.setFont(bold11);
-            dateCell.setAlignment(HorizontalAlignment.LEFT);
-            setBorders(dateCell);
-
-            dataCell = wb.createCellStyle();
-            dataCell.setFont(plain9);
-            dataCell.setWrapText(true);
-            setBorders(dataCell);
-
-            dataCellCenter = wb.createCellStyle();
-            dataCellCenter.setFont(plain9);
-            dataCellCenter.setAlignment(HorizontalAlignment.CENTER);
-            setBorders(dataCellCenter);
+            body = style(workbook, normal, HorizontalAlignment.LEFT);
+            body.setBorderBottom(BorderStyle.HAIR);
+            body.setBottomBorderColor(IndexedColors.GREY_25_PERCENT.getIndex());
+            body.setBorderRight(BorderStyle.HAIR);
+            body.setRightBorderColor(IndexedColors.GREY_25_PERCENT.getIndex());
+            centered = workbook.createCellStyle();
+            centered.cloneStyleFrom(body);
+            centered.setAlignment(HorizontalAlignment.CENTER);
+            title = style(workbook, heading, HorizontalAlignment.CENTER);
+            period = style(workbook, normal, HorizontalAlignment.CENTER);
+            approval = style(workbook, normal, HorizontalAlignment.RIGHT);
+            header = style(workbook, bold, HorizontalAlignment.CENTER);
+            header.setFillForegroundColor(IndexedColors.GREY_25_PERCENT.getIndex());
+            header.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+            header.setBorderBottom(BorderStyle.THIN);
+            day = style(workbook, bold, HorizontalAlignment.LEFT);
+            day.setDataFormat(workbook.createDataFormat().getFormat("[$-0419]dddd dd.mm.yyyy"));
+            day.setBorderBottom(BorderStyle.THIN);
+            day.setBottomBorderColor(IndexedColors.GREY_40_PERCENT.getIndex());
         }
 
-        private void setBorders(CellStyle style) {
-            style.setBorderTop(BorderStyle.THIN);
-            style.setBorderBottom(BorderStyle.THIN);
-            style.setBorderLeft(BorderStyle.THIN);
-            style.setBorderRight(BorderStyle.THIN);
+        private static CellStyle style(Workbook workbook, Font font, HorizontalAlignment horizontal) {
+            var style = workbook.createCellStyle();
+            style.setFont(font);
+            style.setAlignment(horizontal);
+            style.setVerticalAlignment(VerticalAlignment.CENTER);
+            style.setWrapText(true);
+            return style;
         }
     }
 }

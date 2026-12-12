@@ -1,0 +1,13 @@
+<form xmlns:th="http://www.thymeleaf.org" th:fragment="period" class="faculty-period" method="get">
+    <label>Учебный год
+        <select name="year" onchange="this.form.requestSubmit()">
+            <option th:each="y : ${#numbers.sequence(year - 2, year + 2)}" th:value="${y}" th:text="|${y}/${y+1}|" th:selected="${y == year}"></option>
+        </select>
+    </label>
+    <label>Семестр
+        <select name="semester" onchange="this.form.requestSubmit()">
+            <option value="1" th:selected="${semester == 1}">Первый · осень</option>
+            <option value="2" th:selected="${semester == 2}">Второй · весна</option>
+        </select>
+    </label>
+</form>

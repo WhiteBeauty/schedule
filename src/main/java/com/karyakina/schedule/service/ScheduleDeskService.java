@@ -2,6 +2,7 @@ package com.karyakina.schedule.service;
 
 import com.karyakina.schedule.domain.*;
 import com.karyakina.schedule.dto.MonthLessonDto;
+import com.karyakina.schedule.dto.MonthEventDto;
 import com.karyakina.schedule.repository.*;
 import com.karyakina.schedule.util.AcademicYearUtil;
 import lombok.RequiredArgsConstructor;
@@ -21,8 +22,17 @@ public class ScheduleDeskService {
     private final ScheduleTicketRepository tickets;
     private final OccurrenceEditService editor;
 
-    public record Upcoming(String phase, MonthLessonDto lesson, long seconds) {}
-    public record Offer(Long id, LocalDate date, LocalTime start, String groupName, String discipline, String colleague) {}
+    public record Upcoming(String phase, MonthLessonDto lesson, long seconds, MonthEventDto block) {}
+    public record Offer(Long id, LocalDate date, LocalTime start, String groupName, String discipline, String colleague,
+                        SubstitutionRequest.Status status) {
+        public static Offer from(SubstitutionRequest request) {
+            var lesson = request.getLessonInstance();
+            var schedule = lesson.getSchedule();
+            var load = schedule.getTeacherLoad();
+            return new Offer(request.getId(), lesson.getLessonDate(), schedule.getStartTime(), load.getGroup().getName(),
+                    load.getDiscipline().getName(), request.getOriginalTeacher().getFullName(), request.getStatus());
+        }
+    }
     public record History(LocalDate date, String colleague, String discipline, boolean helped) {}
     public record Board(List<Offer> offers, List<History> history, long helped, long received) {}
     public record Report(Long scheduleId, LocalDate date, Long groupId, String description) {}
@@ -39,27 +49,27 @@ public class ScheduleDeskService {
         LocalDate from = today;
         while (!from.isAfter(end)) {
             LocalDate to = from.withDayOfMonth(from.lengthOfMonth());
-            for (MonthLessonDto l : calendar.getRange(from, to, null, teacher.getId(), null, false).lessons()) {
-                if (!teacher.getId().equals(l.actualTeacherId())) continue;
-                LocalDateTime finish = l.date().atTime(LocalTime.parse(l.endTime()));
-                if (!finish.isAfter(now)) continue;
-                LocalDateTime start = l.date().atTime(LocalTime.parse(l.startTime()));
+            var entries = calendar.getRange(from, to, null, teacher.getId(), null, false);
+            var lesson = entries.lessons().stream().filter(l -> teacher.getId().equals(l.actualTeacherId()))
+                    .filter(l -> l.date().atTime(LocalTime.parse(l.endTime())).isAfter(now)).findFirst().orElse(null);
+            var block = entries.events().stream().min(Comparator.comparing(MonthEventDto::startDate)).orElse(null);
+            if (block != null && (lesson == null || block.startDate().isBefore(lesson.date()) && lesson.date().isAfter(today))) {
+                return new Upcoming(block.startDate().isAfter(today) ? "NEXT_BLOCK" : "CURRENT_BLOCK", null, 0, block);
+            }
+            if (lesson != null) {
+                LocalDateTime start = lesson.date().atTime(LocalTime.parse(lesson.startTime()));
                 boolean current = !start.isAfter(now);
-                return new Upcoming(current ? "CURRENT" : "NEXT", l, Duration.between(now, current ? finish : start).toSeconds());
+                LocalDateTime bell = current ? lesson.date().atTime(LocalTime.parse(lesson.endTime())) : start;
+                return new Upcoming(current ? "CURRENT" : "NEXT", lesson, Duration.between(now, bell).toSeconds(), null);
             }
             from = to.plusDays(1);
         }
-        return new Upcoming("EMPTY", null, 0);
+        return new Upcoming("EMPTY", null, 0, null);
     }
 
     public Board board(Teacher teacher) {
         Long id = teacher.getId();
-        List<Offer> pending = substitutions.findPendingForTeacher(id).stream().map(r -> {
-            var i = r.getLessonInstance();
-            var load = i.getSchedule().getTeacherLoad();
-            return new Offer(r.getId(), i.getLessonDate(), i.getSchedule().getStartTime(), load.getGroup().getName(),
-                    load.getDiscipline().getName(), r.getOriginalTeacher().getFullName());
-        }).sorted(Comparator.comparing(Offer::date).thenComparing(Offer::start)).toList();
+        List<Offer> pending = substitutions.findPendingForTeacher(id).stream().map(Offer::from).toList();
         List<History> history = journal.findByOriginalTeacherIdOrActualTeacherId(id, id).stream()
                 .filter(i -> i.getStatus() == LessonInstance.Status.REPLACED && LessonInstanceService.isCredited(i))
                 .filter(i -> !i.getActualTeacher().getId().equals(i.getOriginalTeacher().getId()))
@@ -92,8 +102,9 @@ public class ScheduleDeskService {
         var lesson = calendar.getRange(ticket.getLessonDate(), ticket.getLessonDate(), null, null, ticket.getGroupId(), false)
                 .lessons().stream().filter(l -> l.scheduleId().equals(ticket.getScheduleId())).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Пара уже перенесена или снята"));
+        String reason = "Обращение № " + ticket.getId() + " · " + ticket.getDescription();
         return new OccurrenceEditService.Move(lesson.scheduleId(), lesson.date(), lesson.date(),
-                LocalTime.parse(lesson.startTime()), room, null);
+                LocalTime.parse(lesson.startTime()), room, null, reason.substring(0, Math.min(reason.length(), 240)));
     }
 
     @Transactional

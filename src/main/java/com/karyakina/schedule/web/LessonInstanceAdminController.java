@@ -39,7 +39,8 @@ public class LessonInstanceAdminController {
                 try {
                     groupWindowService.closeWindows(java.util.Map.of(
                             updated.getSchedule().getTeacherLoad().getGroup().getId(),
-                            java.util.Set.of(updated.getLessonDate())), updated.getAcademicYear(), null);
+                            java.util.Set.of(updated.getLessonDate())), updated.getAcademicYear(), null,
+                            note == null || note.isBlank() ? "Диспетчер отменил занятие." : "Причина отмены занятия — " + note.strip());
                 } catch (Exception windowEx) {
                     windowEx.printStackTrace();
                 }

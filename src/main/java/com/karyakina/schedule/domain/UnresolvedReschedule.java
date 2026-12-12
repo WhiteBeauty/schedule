@@ -56,6 +56,14 @@ public class UnresolvedReschedule {
         return "PAIR";
     }
 
+    public boolean belongsTo(int semesterNumber, TeacherLoad load) {
+        if (semester != null || originalDate != null) return belongsTo(semesterNumber);
+        if (load == null) return false;
+        boolean autumn = load.getFirstSemesterHours() != null && load.getFirstSemesterHours() > 0;
+        boolean spring = load.getSecondSemesterHours() != null && load.getSecondSemesterHours() > 0;
+        return semesterNumber == 1 ? autumn && !spring : spring && !autumn;
+    }
+
     public boolean belongsTo(int semesterNumber) {
         if (semester != null) return semester == semesterNumber;
         return originalDate == null

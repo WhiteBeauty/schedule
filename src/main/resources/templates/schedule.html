@@ -12,7 +12,7 @@
 <div th:fragment="topbarRight" class="topbar-right">
     <a class="topbar-bell" th:href="@{/notifications}" aria-label="Уведомления">
         <span th:replace="~{fragments/icons :: bell}"></span>
-        <span class="topbar-bell-badge" id="bellBadge" style="display:none;">0</span>
+        <span class="topbar-bell-badge" data-unread-badge hidden></span>
     </a>
 </div>
 
@@ -21,12 +21,12 @@
     <script src="/js/schedule-desk.js" defer></script>
     <div class="control-bar">
         <div class="control-bar-group">
-            <div class="segmented" id="modeSegmented">
+            <div th:if="${isAdmin}" class="segmented" id="modeSegmented">
                 <button type="button" class="active" data-mode="group">По группам</button>
                 <button type="button" data-mode="teacher">По преподавателям</button>
                 <button type="button" data-mode="room">По аудиториям</button>
             </div>
-            <label class="select-control">
+            <label class="select-control" th:hidden="${!isAdmin}">
                 <span th:replace="~{fragments/icons :: filter}"></span>
                 <select id="entitySelect"></select>
             </label>
@@ -51,7 +51,11 @@
             <a class="btn btn-secondary" th:if="${isAdmin}" th:href="@{/admin/schedule}">
                 <span th:replace="~{fragments/icons :: download}"></span>Скачать расписание
             </a>
-            <a class="btn btn-secondary" th:href="@{/reports}">
+            <label class="select-control">Семестр
+                <select id="weekTerm"><option value="1">Первый</option><option value="2">Второй</option></select>
+            </label>
+            <a th:unless="${isAdmin}" class="btn btn-secondary" href="/time-sync">Сверка часов</a>
+            <a th:if="${isAdmin}" class="btn btn-secondary" th:href="@{/reports}">
                 <span th:replace="~{fragments/icons :: bar-chart}"></span>Отчёты
             </a>
             <a class="btn" th:if="${isAdmin}" th:href="@{/admin/schedule}">
@@ -65,6 +69,7 @@
     </div>
 
     <div class="card" style="flex:1; display:flex; flex-direction:column; min-height:0;">
+        <div id="teacherBlocks" aria-live="polite"></div>
         <div class="week-grid" id="weekGrid">
             <div class="week-grid-head">
                 <div class="week-grid-head-cell"></div>
@@ -110,7 +115,9 @@
     const MONTH_NAMES_RU = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
     const STANDARD_SLOTS = ['08:00-09:35', '09:40-11:25', '11:40-13:25', '13:35-15:10', '15:15-16:50'];
 
-    let mode = 'group';
+    let mode = isAdmin ? 'group' : 'teacher';
+    const periods = new Map();
+    let renderNumber = 0;
     let weekData = {lessons: [], events: []};
     let groupsData = [];
     let teachersData = [];
@@ -131,14 +138,20 @@
     function fmtDate(d) { return d.getDate() + ' ' + MONTH_NAMES_RU[d.getMonth()]; }
 
     function updateWeekLabel() {
+        const mid = addDays(weekMonday, 4);
+        const y = mid.getMonth() >= 6 ? mid.getFullYear() : mid.getFullYear() - 1;
+        const field = document.getElementById('yearSelect');
+        if (!Array.from(field.options).some(o => Number(o.value) === y)) field.add(new Option(y + '/' + (y + 1), y));
+        field.value = y; window.DEFAULT_ACADEMIC_YEAR = y;
+        document.getElementById('weekTerm').value = mid.getMonth() < 6 ? '2' : '1';
         document.getElementById('weekRange').textContent = fmtDate(weekMonday) + ' – ' + fmtDate(addDays(weekMonday, 5));
     }
 
     function loadRefs() {
         return Promise.all([
-            fetch('/api/groups').then(r => r.json()),
+            isAdmin ? fetch('/api/groups').then(r => r.json()) : [],
             fetch('/api/teachers').then(r => r.json()),
-            fetch('/api/classrooms').then(r => r.json()).catch(() => [])
+            isAdmin ? fetch('/api/classrooms').then(r => r.json()).catch(() => []) : []
         ]).then(([groups, teachers, rooms]) => {
             groupsData = groups || [];
             teachersData = teachers || [];
@@ -149,7 +162,7 @@
             }
             populateEntitySelect();
             if (!isAdmin && myTeacherId) document.getElementById('entitySelect').value = myTeacherId;
-            applyInitialSearch();
+            if (isAdmin) applyInitialSearch();
         });
     }
 
@@ -158,14 +171,16 @@
         const from = iso(weekMonday);
         const to = iso(addDays(weekMonday, 5));
         const no = ++requestNo;
-        return fetch('/api/schedule/range?from=' + from + '&to=' + to)
-            .then(r => r.ok ? r.json() : {lessons: [], events: []})
+        return fetch('/api/schedule/range?' + new URLSearchParams({from, to, academicYear: document.getElementById('yearSelect').value}))
+            .then(r => { if (!r.ok) throw Error(); return r.json(); })
             .then(data => {
                 if (no !== requestNo) return;
                 weekData = data || {lessons: [], events: []};
                 renderGrid();
             })
             .catch(() => {
+                if (no !== requestNo) return;
+                document.getElementById('teacherBlocks').replaceChildren();
                 document.getElementById('weekGridBody').innerHTML =
                     '<div style="grid-column:1/-1; padding:2rem;" class="empty-state">Не удалось загрузить расписание</div>';
             });
@@ -235,7 +250,36 @@
         return '';
     }
 
+    async function showPeriod(id, node, token) {
+        const year = document.getElementById('yearSelect').value;
+        const semester = document.getElementById('weekTerm').value;
+        const key = id + '/' + year + '/' + semester;
+        try {
+            if (!periods.has(key)) {
+                const res = await fetch('/api/teachers/' + encodeURIComponent(id) + '/period?' + new URLSearchParams({year, semester}));
+                if (!res.ok) throw Error();
+                periods.set(key, await res.json());
+            }
+            if (renderNumber !== token) return;
+            const rows = periods.get(key);
+            if (!rows.length) { node.textContent = 'На этот семестр нагрузка не назначена.'; return; }
+            const hours = rows.reduce((n, l) => n + l.plannedHours, 0);
+            const pending = rows.filter(l => l.status === 'PRACTICE').reduce((n,l) => n + l.plannedHours, 0);
+            node.textContent = 'План на семестр ' + hours + ' ч.' + (pending ? ' Практика и другие блоки без назначенных дат — ' + pending + ' ч.' : '');
+            const date = rows.map(l => l.firstDate).filter(d => d && d > iso(addDays(weekMonday, 5))).sort()[0];
+            if (date) {
+                const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'btn btn-secondary';
+                jump.textContent = 'К занятию ' + date.split('-').reverse().join('.');
+                jump.onclick = () => { weekMonday = mondayOf(new Date(date + 'T12:00')); loadWeek(); };
+                node.append(' ', jump);
+            }
+        } catch { if (renderNumber === token) node.textContent = 'Не удалось загрузить план семестра.'; }
+    }
+
     function renderGrid() {
+        const token = ++renderNumber;
+        const blocks = document.getElementById('teacherBlocks');
+        blocks.replaceChildren();
         updateWeekLabel();
         const entityValue = document.getElementById('entitySelect').value;
         const body = document.getElementById('weekGridBody');
@@ -257,6 +301,13 @@
             });
         }
 
+        if (mode === 'teacher') {
+            for (const e of (weekData.events || []).filter(e => String(e.teacherId) === entityValue)) {
+                const p = document.createElement('p');
+                p.textContent = e.typeLabel + ' · ' + e.groupName + ' · ' + e.startDate + ' – ' + e.endDate;
+                blocks.append(p);
+            }
+        }
         const used = Array.from(new Set(relevant.map(p => p.startTime.substring(0, 5) + '-' + p.endTime.substring(0, 5))));
         let lastStandard = used.reduce((max, s) => Math.max(max, STANDARD_SLOTS.indexOf(s)), -1);
         if (Object.keys(eventByDay).length) lastStandard = Math.max(lastStandard, 3);
@@ -265,7 +316,8 @@
             .sort();
 
         if (!slots.length) {
-            body.innerHTML = '<div style="grid-column:1/-1;" class="empty-state"><p class="empty-state-title">Нет пар</p><p>На эту неделю пары не найдены</p></div>';
+            body.innerHTML = '<div style="grid-column:1/-1;" class="empty-state"><p class="empty-state-title">На этой неделе обычных пар нет</p><p data-period></p></div>';
+            if (mode === 'teacher') showPeriod(entityValue, body.querySelector('[data-period]'), token);
             return;
         }
 
@@ -334,7 +386,7 @@
         return div.innerHTML;
     }
 
-    document.getElementById('modeSegmented').addEventListener('click', function (e) {
+    document.getElementById('modeSegmented')?.addEventListener('click', function (e) {
         const btn = e.target.closest('button[data-mode]');
         if (!btn) return;
         setMode(btn.dataset.mode);
@@ -342,16 +394,21 @@
     });
 
     document.getElementById('entitySelect').addEventListener('change', renderGrid);
-    document.getElementById('yearSelect').addEventListener('change', function () {
-        const y = Number(this.value);
-        window.DEFAULT_ACADEMIC_YEAR = y;
-        const start = new Date(y, 8, 1);
-        const end = new Date(y + 1, 5, 30);
-        if (weekMonday < mondayOf(start) || weekMonday > end) {
-            weekMonday = mondayOf(start);
-            loadWeek();
-        }
-    });
+    const yearField = document.getElementById('yearSelect'), termField = document.getElementById('weekTerm');
+    function selectTermWeek() {
+        const year = Number(yearField.value);
+        window.DEFAULT_ACADEMIC_YEAR = year;
+        const spring = termField.value === '2', today = new Date();
+        const start = spring ? new Date(year + 1, 0, 14) : new Date(year, 8, 1);
+        const end = spring ? new Date(year + 1, 5, 30) : new Date(year, 11, 30);
+        weekMonday = mondayOf(today >= start && today <= end ? today : start);
+    }
+    function jumpToTerm() { selectTermWeek(); loadWeek(); }
+    yearField.addEventListener('change', jumpToTerm);
+    termField.addEventListener('change', jumpToTerm);
+    const requestedTerm = new URLSearchParams(location.search).get('semester');
+    termField.value = requestedTerm === '1' || requestedTerm === '2' ? requestedTerm : new Date().getMonth() < 6 ? '2' : '1';
+    if (requestedTerm || new URLSearchParams(location.search).has('year')) selectTermWeek();
     document.getElementById('weekPrev').addEventListener('click', function () {
         weekMonday = addDays(weekMonday, -7);
         loadWeek();
@@ -360,14 +417,6 @@
         weekMonday = addDays(weekMonday, 7);
         loadWeek();
     });
-
-    fetch('/api/notifications/unread-count')
-        .then(r => r.ok ? r.json() : null)
-        .then(data => {
-            if (!data) return;
-            var badge = document.getElementById('bellBadge');
-            if (data.unread > 0) { badge.style.display = 'flex'; badge.textContent = data.unread; }
-        }).catch(function () {});
 
     window.onSpecialEventChanged = loadWeek;
     window.DEFAULT_ACADEMIC_YEAR = Number(document.getElementById('yearSelect').value);

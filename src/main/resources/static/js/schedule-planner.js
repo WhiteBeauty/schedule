@@ -90,11 +90,15 @@
                     + describe(c.before) + ' → ' + describe(c.after);
                 preview.append(line);
             }
+            const reason = document.createElement('input');
+            reason.maxLength = 240; reason.required = true;
+            const label = document.createElement('label'); label.textContent = 'Причина изменения'; label.append(reason); preview.append(label);
             const save = document.createElement('button'); save.className = 'btn btn-primary'; save.textContent = 'Опубликовать изменения';
             save.onclick = async () => {
+                if (!reason.value.trim()) { reason.reportValidity(); reason.focus(); return; }
                 save.disabled = true;
                 try {
-                    await api('/api/desk/moves/publish?version=' + encodeURIComponent(p.version), t.move);
+                    await api('/api/desk/moves/publish?version=' + encodeURIComponent(p.version), {...t.move, reason: reason.value.trim()});
                     await refresh(); impact.textContent = 'Изменения опубликованы';
                     if (typeof loadPairs === 'function') loadPairs();
                 } catch (e) { clearSelection(); impact.textContent = e.message; }

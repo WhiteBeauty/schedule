@@ -49,6 +49,17 @@ public class SpecialEvent {
     private String note;
 
     public enum Type {
-        EXAM, PRODUCTION_PRACTICE, STUDY_PRACTICE, DRIVING
+        EXAM, PRODUCTION_PRACTICE, STUDY_PRACTICE, DRIVING;
+
+        public static Type forBlockDiscipline(String name) {
+            if (name == null) return null;
+            String subject = name.strip().toLowerCase(java.util.Locale.ROOT).replace('ё', 'е');
+            if (subject.contains("вождение")) return DRIVING;
+            if (subject.matches("^уп(?:[\\s.\\d-].*)?$") || subject.contains("учебная практика")) return STUDY_PRACTICE;
+            if (subject.matches("^(?:пп|пдп)(?:[\\s.\\d-].*)?$") || subject.contains("производственная практика")
+                    || subject.contains("преддипломная практика")) return PRODUCTION_PRACTICE;
+            if (subject.equals("вкр") || subject.equals("гиа") || (subject.contains("дем") && subject.contains("экз"))) return EXAM;
+            return null;
+        }
     }
 }

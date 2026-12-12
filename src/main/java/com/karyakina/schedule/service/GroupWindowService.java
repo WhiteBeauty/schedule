@@ -30,14 +30,16 @@ public class GroupWindowService {
     private final LessonInstanceRepository lessonInstanceRepository;
     private final LessonInstanceService lessonInstanceService;
     private final NotificationService notificationService;
+    private final java.time.Clock clock;
 
     public record Outcome(int shiftedInDay, List<String> warnings) {
     }
 
     @Transactional
-    public Outcome closeWindows(Map<Long, ? extends Set<LocalDate>> holes, int academicYear, Long sickLeaveId) {
+    public Outcome closeWindows(Map<Long, ? extends Set<LocalDate>> holes, int academicYear, Long sickLeaveId, String reason) {
         if (holes == null || holes.isEmpty()) return new Outcome(0, List.of());
-        LocalDate today = LocalDate.now();
+        var now = java.time.LocalDateTime.now(clock);
+        LocalDate today = now.toLocalDate();
         LocalDate min = null;
         for (Set<LocalDate> dates : holes.values()) {
             for (LocalDate d : dates) {
@@ -56,8 +58,8 @@ public class GroupWindowService {
                 for (int guard = 0; guard < GenerationGrid.pairsPerDay() * 2; guard++) {
                     TreeSet<Integer> pairs = cal.pairsOfGroup(groupId, date);
                     int gap = firstGap(pairs);
-                    if (gap < 0) break;
-                    if (shiftIntoGap(cal, groupId, date, gap, pairs, academicYear, sickLeaveId)) {
+                    if (gap < 0 || !date.atTime(GenerationGrid.start(gap)).isAfter(now)) break;
+                    if (shiftIntoGap(cal, groupId, date, gap, pairs, academicYear, sickLeaveId, reason)) {
                         shifted++;
                         continue;
                     }
@@ -82,13 +84,13 @@ public class GroupWindowService {
     }
 
     private boolean shiftIntoGap(CalendarSlotFinder.Calendar cal, Long groupId, LocalDate date, int gap,
-                                 TreeSet<Integer> pairs, int academicYear, Long sickLeaveId) {
+                                 TreeSet<Integer> pairs, int academicYear, Long sickLeaveId, String reason) {
         Set<Integer> candidates = new LinkedHashSet<>(List.of(pairs.last(), pairs.ceiling(gap), pairs.floor(gap), pairs.first()));
         for (int idx : candidates) {
             CalendarSlotFinder.Occ occ = occurrenceAt(cal, groupId, date, idx);
             if (occ == null) continue;
             Schedule source = scheduleRepository.findById(occ.scheduleId).orElse(null);
-            if (source == null || source.getTeacherLoad() == null) continue;
+            if (source == null || source.getTeacherLoad() == null || !date.atTime(source.getStartTime()).isAfter(java.time.LocalDateTime.now(clock))) continue;
             if (cal.isTeacherBusy(occ.teacherId, date, gap) || cal.isTeacherAbsent(occ.teacherId, date)) continue;
             TeacherLoad load = source.getTeacherLoad();
             String room = cal.freeRoom(source.getClassroom(), date, gap, students(load), discipline(load));
@@ -99,12 +101,12 @@ public class GroupWindowService {
             int week = AcademicYearUtil.academicWeek(date, academicYear);
             cancel(li, "Сдвинута на " + (gap + 1) + "-ю пару, чтобы у группы не было окна", sickLeaveId);
             Schedule row = saveOneOff(load, date, gap, room, week, academicYear, date,
-                    "Сдвиг внутри дня: закрытие окна у группы", sickLeaveId);
+                    "Закрытие окна у группы. " + reason, sickLeaveId);
             cal.release(source.getId(), date);
             cal.occupy(new CalendarSlotFinder.Slot(date, gap, room, week, false), load, occ.teacherId, row.getId());
             lessonInstanceService.generateInstancesForDate(date, academicYear);
             notify(load, date + ": " + discipline(load) + ", группа " + load.getGroup().getName() + " — вместо "
-                    + (idx + 1) + "-й пары будет " + (gap + 1) + "-я (" + GenerationGrid.start(gap) + "), ауд. " + room + ".");
+                    + (idx + 1) + "-й пары будет " + (gap + 1) + "-я (" + GenerationGrid.start(gap) + "), ауд. " + room + ". Причина — закрытие окна у группы. " + reason);
             return true;
         }
         return false;

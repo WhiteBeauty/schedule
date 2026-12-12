@@ -32,30 +32,31 @@ public class TeacherAvailabilityService {
     private final TeacherLoadRepository loadRepository;
     private final TarificationRepository tarificationRepository;
 
-    public List<Map<String, Object>> list(Long tarificationId, Integer semester) {
-        Tarification tarification = tarificationId == null ? null : tarificationRepository.findById(tarificationId).orElse(null);
+    public List<Map<String, Object>> list(Long tarificationId, Integer semester, Integer academicYear) {
+        Tarification tariff = tarificationId == null ? null : tarificationRepository.findById(tarificationId).orElseThrow();
+        int year = tariff != null ? tariff.getAcademicYear() : academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
+        int term = semester != null && semester == 2 ? 2 : 1;
+        double weeks = AcademicYearUtil.getSemesterWeeks(term, year);
         Map<Long, Teacher> teachers = new HashMap<>();
-        Map<Long, Double> pairsPerWeek = new HashMap<>();
-        if (tarification == null) {
-            teacherRepository.findAll().forEach(t -> teachers.put(t.getId(), t));
-        } else {
-            int sem = semester != null && semester == 2 ? 2 : 1;
-            double weeks = AcademicYearUtil.getSemesterWeeks(sem, tarification.getAcademicYear());
-            for (TeacherLoad load : loadRepository.findByTarificationId(tarification.getId())) {
-                if (load.getTeacher() == null || Boolean.TRUE.equals(load.getOverload())) continue;
-                teachers.putIfAbsent(load.getTeacher().getId(), load.getTeacher());
-                if (load.getDiscipline() != null
-                        && ScheduleGeneratorService.isPracticeOrDriving(load.getDiscipline().getName())) continue;
-                Integer hours = sem == 2 ? load.getSecondSemesterHours() : load.getFirstSemesterHours();
-                pairsPerWeek.merge(load.getTeacher().getId(), (hours == null ? 0 : hours) / weeks / 2.0, Double::sum);
-            }
+        if (tariff == null) teacherRepository.findAll().forEach(t -> teachers.put(t.getId(), t));
+        var regular = new HashMap<Long, Integer>();
+        var blocks = new HashMap<Long, Integer>();
+        var loads = tariff == null ? loadRepository.findByAcademicYear(year) : loadRepository.findByTarificationId(tarificationId);
+        for (TeacherLoad load : loads) {
+            if (load.getTeacher() == null || Boolean.TRUE.equals(load.getOverload())) continue;
+            Teacher teacher = load.getTeacher();
+            teachers.putIfAbsent(teacher.getId(), teacher);
+            Integer hours = term == 2 ? load.getSecondSemesterHours() : load.getFirstSemesterHours();
+            var totals = ScheduleGeneratorService.isPracticeOrDriving(load.getDiscipline().getName()) ? blocks : regular;
+            totals.merge(teacher.getId(), hours == null ? 0 : hours, Integer::sum);
         }
-        List<Map<String, Object>> rows = new ArrayList<>();
-        teachers.values().stream()
-                .sorted(Comparator.comparing(t -> t.getFullName() == null ? "" : t.getFullName()))
-                .forEach(t -> rows.add(toRow(t, pairsPerWeek.containsKey(t.getId())
-                        ? (int) Math.round(pairsPerWeek.get(t.getId())) : null)));
-        return rows;
+        return teachers.values().stream().sorted(java.util.Comparator.comparing(Teacher::getFullName)).map(t -> {
+            int contact = regular.getOrDefault(t.getId(), 0), block = blocks.getOrDefault(t.getId(), 0);
+            var row = toRow(t, (int) Math.round(contact / weeks / 2));
+            row.put("blockHours", block);
+            row.put("semesterHours", contact + block);
+            return row;
+        }).toList();
     }
 
     @Transactional

@@ -52,19 +52,6 @@
         </a>
     </div>
 
-    <div class="settings-grid" th:unless="${isAdmin}">
-        <a class="settings-tile" th:href="@{/curatorship}">
-            <div class="settings-tile-icon"><span th:replace="~{fragments/icons :: users}"></span></div>
-            <div class="settings-tile-title">Кураторство</div>
-            <div class="settings-tile-text">Ваши закреплённые группы, журнал мероприятий</div>
-        </a>
-        <a class="settings-tile" th:href="@{/time-sync}">
-            <div class="settings-tile-icon"><span th:replace="~{fragments/icons :: bar-chart}"></span></div>
-            <div class="settings-tile-title">Сверка часов</div>
-            <div class="settings-tile-text">Плановые и фактические часы по вашей нагрузке</div>
-        </a>
-    </div>
-
     <div class="card" id="password" style="max-width:560px;">
         <div class="card-header"><span class="card-title">Вход и пароль</span></div>
         <p class="text-muted" style="font-size:13px; margin:0 0 12px;">

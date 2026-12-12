@@ -63,6 +63,12 @@ public class ScheduleGenerationController {
                 .orElseGet(() -> ResponseEntity.noContent().build());
     }
 
+    @org.springframework.web.bind.annotation.DeleteMapping("/{sessionId}/draft")
+    public ResponseEntity<Void> discard(@PathVariable String sessionId, Authentication authentication) {
+        if (requireAdmin(authentication) == null) return ResponseEntity.status(403).build();
+        return generatorService.discardDraft(sessionId) ? ResponseEntity.noContent().build() : ResponseEntity.status(409).build();
+    }
+
     @PostMapping("/{sessionId}/resolve")
     public ResponseEntity<GenerationResultDTO> resolve(@PathVariable String sessionId,
                                                        @RequestBody(required = false) List<ResolutionDecision> decisions,

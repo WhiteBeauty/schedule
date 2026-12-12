@@ -25,6 +25,16 @@ public interface ScheduleRepository extends JpaRepository<Schedule, Long> {
         @Param("academicYear") Integer academicYear
     );
 
+    @EntityGraph(attributePaths = {"teacherLoad", "teacherLoad.teacher", "teacherLoad.group", "teacherLoad.discipline"})
+    @Query("""
+            select s from Schedule s where s.academicYear = :year and (s.teacherLoad.teacher.id = :teacherId or exists
+            (select i.id from LessonInstance i where i.schedule = s and i.lessonDate between :start and :end
+             and (i.originalTeacher.id = :teacherId or i.actualTeacher.id = :teacherId)))
+            """)
+    List<Schedule> findForTeacherCalendar(@Param("year") int year, @Param("teacherId") Long teacherId,
+                                          @Param("start") java.time.LocalDate start, @Param("end") java.time.LocalDate end);
+
+    @EntityGraph(attributePaths = {"teacherLoad", "teacherLoad.teacher", "teacherLoad.group", "teacherLoad.discipline"})
     List<Schedule> findByAcademicYearAndDayOfWeek(Integer academicYear, java.time.DayOfWeek dayOfWeek);
 
     List<Schedule> findByAcademicYearAndAcademicWeek(Integer academicYear, Integer academicWeek);

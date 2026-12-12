@@ -129,7 +129,7 @@ public class SickLeaveReschedulingService {
             }
 
             GroupWindowService.Outcome windows = groupWindowService.closeWindows(holes, sickLeave.getAcademicYear(),
-                    sickLeave.getId());
+                    sickLeave.getId(), "Причина отсутствия преподавателя — " + (sickLeave.getReason() == null ? "больничный" : sickLeave.getReason()) + ".");
             if (windows.shiftedInDay() > 0) {
                 warnings.add("Чтобы у групп не было окон в дни отсутствия, сдвинуто пар внутри дня: "
                         + windows.shiftedInDay() + ".");
@@ -367,7 +367,7 @@ public class SickLeaveReschedulingService {
         String message = "Пара перенесена: " + disciplineName + ", группа " + groupName
                 + ". Было: " + instance.getLessonDate() + " " + original.getStartTime()
                 + ". Стало: " + date + " " + start + ", ауд. " + room
-                + ". Преподаватель не меняется: " + teacher.getFullName() + "."
+                + ". Причина — отсутствие преподавателя (" + reasonLabel(sickLeave) + ")."
                 + (slot.createsWindow() ? " Без окна у группы поставить не удалось." : "");
 
         notificationService.notifyTeacher(teacher, Notification.Type.SCHEDULE_CHANGED,

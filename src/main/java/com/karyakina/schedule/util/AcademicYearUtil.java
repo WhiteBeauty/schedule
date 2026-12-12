@@ -2,6 +2,7 @@ package com.karyakina.schedule.util;
 
 import java.time.LocalDate;
 import java.time.MonthDay;
+import java.time.YearMonth;
 import java.util.Set;
 
 public class AcademicYearUtil {
@@ -27,6 +28,10 @@ public class AcademicYearUtil {
 
     public static int academicYearOf(LocalDate date) {
         return date.getMonthValue() >= 7 ? date.getYear() : date.getYear() - 1;
+    }
+
+    public static YearMonth monthOf(int academicYear, int month) {
+        return YearMonth.of(month >= 7 ? academicYear : academicYear + 1, month);
     }
 
     public static int academicWeek(LocalDate date, int academicYear) {

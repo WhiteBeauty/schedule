@@ -84,6 +84,11 @@ public class SpecialEventController {
         }
     }
 
+    @GetMapping("/loads")
+    public List<SpecialEventService.LoadOption> loads(@RequestParam Long groupId, @RequestParam int academicYear) {
+        return specialEventService.loadOptions(groupId, academicYear);
+    }
+
     @GetMapping
     public ResponseEntity<List<SpecialEvent>> list(
             @RequestParam Long groupId,

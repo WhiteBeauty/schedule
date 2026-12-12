@@ -55,6 +55,7 @@ public class ApiController {
     private final AuthService authService;
     private final ScheduleExportService scheduleExportService;
     private final HourAccountingService hourAccountingService;
+    private final HoursRecalculationService hoursRecalculationService;
     private final PlacementAuditService placementAuditService;
     private final SubstitutionService substitutionService;
     private final NotificationService notificationService;
@@ -156,8 +157,10 @@ public class ApiController {
     }
 
     @GetMapping("/teachers")
-    public ResponseEntity<List<Teacher>> teachers() {
-        List<Teacher> teachers = teacherRepository.findAll();
+    public ResponseEntity<List<Teacher>> teachers(Authentication authentication) {
+        User caller = userRepository.findByEmail(authentication.getName()).orElseThrow();
+        List<Teacher> teachers = caller.getRole() == User.Role.ADMIN ? teacherRepository.findAll()
+                : java.util.Optional.ofNullable(caller.getTeacher()).stream().toList();
         teachers.forEach(t -> {
             if (t.getUser() != null && t.getEmail() == null) {
                 t.setEmail(t.getUser().getEmail());
@@ -263,17 +266,41 @@ public class ApiController {
     }
 
     @GetMapping("/teachers/{id}")
-    public ResponseEntity<Teacher> getTeacher(@PathVariable Long id) {
+    public ResponseEntity<Teacher> getTeacher(@PathVariable Long id, Authentication authentication) {
+        if (!maySeeTeacher(id, authentication)) return ResponseEntity.notFound().build();
         Teacher teacher = teacherRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Teacher not found: " + id));
         return ResponseEntity.ok(teacher);
     }
 
-@GetMapping("/teachers/{id}/profile")
+    private boolean maySeeTeacher(Long id, Authentication auth) {
+        User caller = userRepository.findByEmail(auth.getName()).orElseThrow();
+        return caller.getRole() == User.Role.ADMIN || caller.getTeacher() != null && caller.getTeacher().getId().equals(id);
+    }
+
+    private Long calendarTeacher(Long selected, Authentication auth) {
+        User caller = userRepository.findByEmail(auth.getName()).orElseThrow();
+        if (caller.getRole() == User.Role.ADMIN) return selected;
+        if (caller.getTeacher() == null) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
+        return caller.getTeacher().getId();
+    }
+
+    @GetMapping("/teachers/{id}/profile")
     public ResponseEntity<TeacherProfileDto> teacherProfile(@PathVariable Long id,
-                                                            @RequestParam(required = false) Integer year) {
+                                                            @RequestParam(required = false) Integer year, Authentication authentication) {
+        if (!maySeeTeacher(id, authentication)) return ResponseEntity.notFound().build();
         if (year == null) { year = AcademicYearUtil.getCurrentAcademicYearStart(); }
         return ResponseEntity.ok(teacherLoadService.buildProfile(id, year));
+    }
+
+    @GetMapping("/teachers/{id}/period")
+    public ResponseEntity<?> teacherPeriod(@PathVariable Long id, @RequestParam int year,
+                                           @RequestParam int semester, Authentication authentication) {
+        if (!maySeeTeacher(id, authentication)) return ResponseEntity.notFound().build();
+        if (semester != 1 && semester != 2) return ResponseEntity.badRequest().build();
+        var rows = hourAccountingService.progressToDate(year, semester, id).values().stream()
+                .filter(l -> l.plannedHours() > 0 || l.readHours() > 0).toList();
+        return ResponseEntity.ok(rows);
     }
 
     @GetMapping("/groups")
@@ -357,9 +384,9 @@ public class ApiController {
     }
 
 @GetMapping("/productivity")
-    public ResponseEntity<List<ProductivityDto>> productivity(@RequestParam(required = false) Integer year) {
+    public ResponseEntity<List<ProductivityDto>> productivity(@RequestParam(required = false) Integer year, Authentication authentication) {
         if (year == null) { year = AcademicYearUtil.getCurrentAcademicYearStart(); }
-        return ResponseEntity.ok(teacherLoadService.calculateProductivity(year));
+        return ResponseEntity.ok(teacherLoadService.calculateProductivity(year, calendarTeacher(null, authentication)));
     }
 
     @GetMapping("/monthly/{loadId}")
@@ -418,6 +445,7 @@ public class ApiController {
         }
     }
 
+    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/monthly/{recordId}/adjust")
     public ResponseEntity<MonthlyRecord> adjustMonthly(@PathVariable Long recordId,
                                                         @RequestBody Map<String, Object> body,
@@ -430,7 +458,12 @@ public class ApiController {
         Object raw = body.get("adjustedHours");
         Integer adjusted = raw == null || raw.toString().isBlank() ? null : Integer.valueOf(raw.toString());
         String note = body.get("note") != null ? body.get("note").toString() : "";
-        return ResponseEntity.ok(monthlyRecordService.adjust(recordId, adjusted, note, "admin:" + adminDisplayName(user)));
+        MonthlyRecord record = monthlyRecordService.adjust(recordId, adjusted, note, "admin:" + adminDisplayName(user));
+        if (adjusted != null && adjusted > 0 && record.getMonth() != null) {
+            TeacherLoad load = record.getTeacherLoad();
+            hoursRecalculationService.afterHoursCredited(load.getAcademicYear(), record.getMonth() >= 9 ? 1 : 2, List.of(load.getId()));
+        }
+        return ResponseEntity.ok(record);
     }
 
     @GetMapping("/monthly/export/csv")
@@ -556,8 +589,10 @@ public class ApiController {
     @GetMapping("/hours/sverka/month")
     public ResponseEntity<List<HourAccountingService.PeriodHoursSummary>> hoursSverkaMonth(
             @RequestParam(required = false) Integer academicYear,
+            @RequestParam(required = false) Integer month,
             @RequestParam(required = false) Long teacherId,
             Authentication authentication) {
+        if (month != null && (month < 1 || month > 12)) return ResponseEntity.badRequest().build();
         User user = userRepository.findByEmail(authentication.getName())
                 .orElseThrow(() -> new RuntimeException("User not found"));
         Long effectiveTeacherId = teacherId;
@@ -567,7 +602,7 @@ public class ApiController {
             }
             effectiveTeacherId = user.getTeacher().getId();
         }
-        return ResponseEntity.ok(hourAccountingService.getMonthlySummary(academicYear, effectiveTeacherId));
+        return ResponseEntity.ok(hourAccountingService.getMonthlySummary(academicYear, effectiveTeacherId, month));
     }
 
     @GetMapping("/hours/placement-audit")
@@ -665,7 +700,7 @@ public class ApiController {
 
     @GetMapping("/schedule/progress")
     public ResponseEntity<Map<Long, HourAccountingService.LoadProgress>> scheduleProgress(
-            @RequestParam(required = false) Integer year,
+            @RequestParam(required = false) Integer year, @RequestParam(required = false) Integer semester,
             Authentication authentication) {
         if (year == null) { year = AcademicYearUtil.getCurrentAcademicYearStart(); }
         User user = userRepository.findByEmail(authentication.getName())
@@ -673,7 +708,8 @@ public class ApiController {
         if (user.getRole() != User.Role.ADMIN) {
             return ResponseEntity.status(403).build();
         }
-        return ResponseEntity.ok(hourAccountingService.progressToDate(year));
+        if (semester != null && semester != 1 && semester != 2) return ResponseEntity.badRequest().build();
+        return ResponseEntity.ok(hourAccountingService.progressToDate(year, semester, null));
     }
 
     @PostMapping("/schedule")
@@ -1126,11 +1162,11 @@ public class ApiController {
             @RequestParam int month,
             @RequestParam(required = false) Integer academicYear,
             @RequestParam(required = false) Long teacherId,
-            @RequestParam(required = false) Long groupId) {
+            @RequestParam(required = false) Long groupId, Authentication authentication) {
         if (month < 1 || month > 12) {
             return ResponseEntity.badRequest().build();
         }
-        return ResponseEntity.ok(monthScheduleService.getMonth(year, month, academicYear, teacherId, groupId));
+        return ResponseEntity.ok(monthScheduleService.getMonth(year, month, academicYear, calendarTeacher(teacherId, authentication), groupId));
     }
 
     @GetMapping("/schedule/range")
@@ -1139,11 +1175,11 @@ public class ApiController {
             @RequestParam @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate to,
             @RequestParam(required = false) Integer academicYear,
             @RequestParam(required = false) Long teacherId,
-            @RequestParam(required = false) Long groupId) {
+            @RequestParam(required = false) Long groupId, Authentication authentication) {
         if (to.isBefore(from) || java.time.temporal.ChronoUnit.DAYS.between(from, to) > 62) {
             return ResponseEntity.badRequest().build();
         }
-        return ResponseEntity.ok(monthScheduleService.getRange(from, to, academicYear, teacherId, groupId, true));
+        return ResponseEntity.ok(monthScheduleService.getRange(from, to, academicYear, calendarTeacher(teacherId, authentication), groupId, true));
     }
 
     @PostMapping("/pairs")
@@ -1309,6 +1345,8 @@ public class ApiController {
                     .academicYear(before.getAcademicYear())
                     .build();
 
+            String reason = body.get("reason") instanceof String value ? value.strip() : "";
+            if (reason.length() > 240) return ResponseEntity.badRequest().body(Map.of("error", "Причина длиннее 240 символов"));
             Schedule updated = scheduleService.updateSchedule(
                 id,
                 DayOfWeek.valueOf(dayOfWeek.toUpperCase()),
@@ -1320,7 +1358,7 @@ public class ApiController {
 
             if (beforeSnapshot != null) {
                 try {
-                    scheduleChangeNotifier.pairUpdated(beforeSnapshot, updated, adminDisplayName(user));
+                    scheduleChangeNotifier.pairUpdated(beforeSnapshot, updated, adminDisplayName(user), reason);
                 } catch (Exception notifyEx) {
                     notifyEx.printStackTrace();
                 }

@@ -103,6 +103,14 @@ public class ScheduleSolver {
         }
         Map<String, Integer> values = new HashMap<>(metrics.values());
         values.put("undesiredTeacherPairs", undesired);
+        int groupWindows = groups.values().stream().mapToInt(group -> {
+            int windows = 0;
+            for (int day = 0; day < GenerationGrid.days(); day++) {
+                windows += Integer.bitCount(dayWindows(index.groupTimeline(group.id()), group, day));
+            }
+            return windows;
+        }).sum();
+        values.put("groupGaps", groupWindows);
         List<SolverResult.Unplaced> unplaced = buildUnplaced(input, missing, blockStats);
         placed.sort(Comparator.comparingInt(SolverResult.PlacedPair::dayIndex)
                 .thenComparingInt(SolverResult.PlacedPair::pairIndex)
@@ -609,7 +617,7 @@ public class ScheduleSolver {
 
         java.util.Set<String> unfixable = new java.util.HashSet<>();
         for (int iteration = 0; iteration < 2000; iteration++) {
-            List<SolverResult.PlacedPair> day = findGappyDay(index, placed, unfixable);
+            List<SolverResult.PlacedPair> day = findGappyDay(index, groups, placed, unfixable);
             if (day == null) {
                 return;
             }
@@ -625,12 +633,8 @@ public class ScheduleSolver {
                 continue;
             }
 
-            boolean[] line = index.groupTimeline(groupId);
-            int first = day.get(0).pairIndex();
-            int last = day.get(day.size() - 1).pairIndex();
-            int gapIdx = first;
-            while (gapIdx <= last && line[GenerationGrid.flat(dayIdx, gapIdx)]) gapIdx++;
-            final int gap = gapIdx;
+            int gaps = dayWindows(index.groupTimeline(groupId), group, dayIdx);
+            int gap = Integer.numberOfTrailingZeros(gaps);
             long before = day.stream().filter(p -> p.pairIndex() < gap).count();
             long after = day.size() - before;
             SolverResult.PlacedPair edge = after <= before ? day.get(day.size() - 1) : day.get(0);
@@ -655,8 +659,8 @@ public class ScheduleSolver {
         }
     }
 
-    private List<SolverResult.PlacedPair> findGappyDay(OccupancyIndex index, List<SolverResult.PlacedPair> placed,
-                                                       java.util.Set<String> unfixable) {
+    private List<SolverResult.PlacedPair> findGappyDay(OccupancyIndex index, Map<Long, SolverInput.GroupRef> groups,
+                                                     List<SolverResult.PlacedPair> placed, java.util.Set<String> unfixable) {
         Map<String, List<SolverResult.PlacedPair>> byGroupDay = new HashMap<>();
         for (SolverResult.PlacedPair p : placed) {
             byGroupDay.computeIfAbsent(p.groupId() + "_" + p.dayIndex(), k -> new ArrayList<>()).add(p);
@@ -666,18 +670,7 @@ public class ScheduleSolver {
             List<SolverResult.PlacedPair> day = e.getValue();
             long groupId = day.get(0).groupId();
             int dayIdx = day.get(0).dayIndex();
-            boolean[] line = index.groupTimeline(groupId);
-            int first = -1;
-            int last = -1;
-            int busy = 0;
-            for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {
-                if (line[GenerationGrid.flat(dayIdx, p)]) {
-                    if (first < 0) first = p;
-                    last = p;
-                    busy++;
-                }
-            }
-            if (first >= 0 && last - first + 1 != busy) {
+            if (dayWindows(index.groupTimeline(groupId), groups.get(groupId), dayIdx) != 0) {
                 day.sort(Comparator.comparingInt(SolverResult.PlacedPair::pairIndex));
                 return day;
             }
@@ -727,7 +720,7 @@ public class ScheduleSolver {
                 index.place(moved);
                 attempt.add(moved);
             }
-            if (ok && !dayHasGap(index.groupTimeline(group.id()), dayIdx)) {
+            if (ok && dayWindows(index.groupTimeline(group.id()), group, dayIdx) == 0) {
                 placed.removeAll(day);
                 placed.addAll(attempt);
                 return true;
@@ -753,7 +746,7 @@ public class ScheduleSolver {
                 int flat = GenerationGrid.flat(day, pair);
                 if (line[flat]) continue;
                 line[flat] = true;
-                boolean gap = dayHasGap(line, day);
+                boolean gap = dayWindows(line, group, day) != 0;
                 line[flat] = false;
                 if (gap) continue;
                 for (GenerationGrid.Room room : rooms) {
@@ -770,18 +763,24 @@ public class ScheduleSolver {
         return best;
     }
 
-    private static boolean dayHasGap(boolean[] line, int dayIdx) {
-        int first = -1;
-        int last = -1;
-        int busy = 0;
-        for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {
-            if (line[GenerationGrid.flat(dayIdx, p)]) {
-                if (first < 0) first = p;
-                last = p;
-                busy++;
-            }
+    private static int dayWindows(boolean[] line, SolverInput.GroupRef group, int day) {
+        return GenerationGrid.windows(occupiedSlots(line, day), lunchSlots(group, day));
+    }
+
+    private static int occupiedSlots(boolean[] line, int day) {
+        int mask = 0;
+        for (int pair = 0; pair < GenerationGrid.pairsPerDay(); pair++) {
+            if (line[GenerationGrid.flat(day, pair)]) mask |= 1 << pair;
         }
-        return first >= 0 && last - first + 1 != busy;
+        return mask;
+    }
+
+    private static int lunchSlots(SolverInput.GroupRef group, int day) {
+        int mask = 0;
+        for (int pair = 0; pair < GenerationGrid.pairsPerDay(); pair++) {
+            if (group.blockedSlots().contains(GenerationGrid.flat(day, pair))) mask |= 1 << pair;
+        }
+        return mask;
     }
 
     private List<SolverInput.Demand> orderUnits(SolverInput input, Random random) {

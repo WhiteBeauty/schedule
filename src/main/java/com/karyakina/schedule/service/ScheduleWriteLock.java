@@ -24,6 +24,12 @@ public final class ScheduleWriteLock extends StaticMethodMatcherPointcutAdvisor 
     @Retention(RetentionPolicy.RUNTIME)
     public @interface Guarded {}
 
+    public static final class Busy extends IllegalStateException {
+        Busy() {
+            super("Расписание ещё обновляется. Повторите сохранение после завершения фоновой проверки.");
+        }
+    }
+
     private final ReentrantLock lock = new ReentrantLock(true);
 
     public ScheduleWriteLock() {
@@ -55,7 +61,7 @@ public final class ScheduleWriteLock extends StaticMethodMatcherPointcutAdvisor 
     private void acquire() {
         try {
             if (!lock.tryLock(20, TimeUnit.SECONDS)) {
-                throw new IllegalStateException("Сейчас изменяется расписание или засчитываются часы. Повторите операцию через несколько секунд.");
+                throw new Busy();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

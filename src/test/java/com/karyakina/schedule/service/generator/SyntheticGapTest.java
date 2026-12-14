@@ -4,12 +4,13 @@ import org.junit.jupiter.api.Test;
 
 import java.util.*;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class SyntheticGapTest {
 
     @Test
-    void heavyLoadKeepsGroupGapsLow() {
+    void heavyLoadHasNoGroupWindows() {
         SolverResult result = runScenario(18, 18, new int[][]{
                 {0, 1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11}, {0, 5, 9, 12, 13},
                 {2, 6, 10, 14}, {3, 7, 11, 15}, {4, 8, 12, 16}, {1, 5, 13, 17},
@@ -21,8 +22,7 @@ public class SyntheticGapTest {
                 + " recomputed=" + recomputedGaps + " placed=" + result.placed().size());
 
         verifyPlacement(result, 324, 180);
-        assertTrue(recomputedGaps <= 3,
-                "Слишком много окон у групп на плотной сетке: " + recomputedGaps);
+        assertEquals(0, recomputedGaps);
     }
 
     @Test
@@ -39,11 +39,34 @@ public class SyntheticGapTest {
         assertTrue(recomputedGaps == 0, "При умеренной загрузке окон быть не должно: " + recomputedGaps);
     }
 
+    @Test
+    void anUnavoidableWindowKeepsBothLessons() {
+        Set<Integer> otherDays = Set.of(1, 2, 3, 4);
+        var firstOnly = new TeacherAvailability(otherDays, Set.of(), 0, Set.of(1, 2, 3, 4), Set.of());
+        var thirdOnly = new TeacherAvailability(otherDays, Set.of(), 0, Set.of(0, 1, 3, 4), Set.of());
+        var input = new SolverInput(List.of(new SolverInput.GroupRef(1L, "Группа", 10, 5, 18, Set.of())),
+                List.of(new SolverInput.TeacherRef(1L, "Первый", Set.of(), firstOnly),
+                        new SolverInput.TeacherRef(2L, "Второй", Set.of(), thirdOnly)),
+                List.of(new GenerationGrid.Room("101", 30)),
+                List.of(new SolverInput.Demand(1L, 1L, 1L, "Первый предмет", 1L, 1, 2, Set.of(), Set.of(), null),
+                        new SolverInput.Demand(2L, 1L, 2L, "Второй предмет", 2L, 1, 2, Set.of(), Set.of(), null)),
+                SolverConfig.defaults());
+        var solver = new ScheduleSolver();
+        solver.setMaxMillis(1000);
+        var result = solver.solve(input);
+        assertEquals(2, result.placed().size());
+        assertEquals(0, result.missingPairs());
+        assertEquals(1, result.metrics().get("groupGaps"));
+    }
+
     private void verifyPlacement(SolverResult result, int demand, int minimumPlaced) {
         org.junit.jupiter.api.Assertions.assertEquals(demand, result.placed().size() + result.missingPairs());
         assertTrue(result.placed().size() >= minimumPlaced);
         Set<String> teachers = new HashSet<>(), groups = new HashSet<>(), rooms = new HashSet<>();
+        Map<String, Integer> groupDayCounts = new HashMap<>();
         for (var p : result.placed()) {
+            int count = groupDayCounts.merge(p.groupId() + "/" + p.dayIndex(), 1, Integer::sum);
+            assertTrue(count <= 4);
             assertTrue(teachers.add(p.teacherId() + "/" + p.flat()));
             assertTrue(groups.add(p.groupId() + "/" + p.flat()));
             assertTrue(rooms.add(p.room() + "/" + p.flat()));

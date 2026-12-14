@@ -15,6 +15,9 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -173,7 +176,7 @@ public class SpecialEventService {
                 Long teacherId = load.getTeacher() != null ? load.getTeacher().getId() : null;
                 CalendarSlotFinder.Outcome outcome = calendar.find(new CalendarSlotFinder.Request(load, teacherId,
                         currentDate.with(DayOfWeek.MONDAY), AcademicYearUtil.semesterEnd(semester, academicYear), semester,
-                        s.getClassroom(), GenerationGrid.pairIndex(s.getStartTime()), true));
+                        s.getClassroom(), GenerationGrid.pairIndex(s.getStartTime())));
 
                 String teacherName = load.getTeacher() != null ? load.getTeacher().getFullName() : "Не назначен";
                 String dayName = GenerationGrid.dayName(GenerationGrid.dayIndex(currentDate.getDayOfWeek()));
@@ -202,6 +205,7 @@ public class SpecialEventService {
                             .hours(li.getDurationHours())
                             .reason(reason)
                             .academicYear(academicYear)
+                            .semester(semester)
                             .build());
                     continue;
                 }
@@ -221,8 +225,8 @@ public class SpecialEventService {
                         .build());
                 calendar.occupy(slot, load, teacherId, movedRow.getId());
                 if (slot.createsWindow()) {
-                    warnings.add(load.getDiscipline().getName() + " перенесена на " + slot.date() + ", "
-                            + (slot.pairIdx() + 1) + "-я пара, без окна у группы поставить не удалось.");
+                    warnings.add("Окно у группы " + group.getName() + " · " + slot.date()
+                            + ". Для переноса занятия не нашлось места без окна.");
                 }
 
                 notifyEventMove(movedRow, currentDate, s.getStartTime(), slot.date(), event);
@@ -277,20 +281,20 @@ public class SpecialEventService {
     // после генерации снимаем пары с дней экзаменов и практик
     @ScheduleWriteLock.Guarded
     @Transactional
-    public int reapplyEvents(int academicYear) {
-        LocalDate today = LocalDate.now();
-        int moved = 0;
-        for (SpecialEvent event : specialEventRepository.findByAcademicYear(academicYear)) {
-            if (event.getGroup() == null || event.getEndDate().isBefore(today)) continue;
-            LocalDate from = event.getStartDate().isBefore(today) ? today : event.getStartDate();
-            List<SpecialEventDtos.MovedPair> m = new ArrayList<>();
-            List<SpecialEventDtos.UnresolvedConflict> u = new ArrayList<>();
-            List<String> w = new ArrayList<>();
-            displace(event, from, event.getEndDate(), "system:events", m, u, w);
-            coverByRecalculation(academicYear, u, w);
-            moved += m.size();
+    public int reapplyEvents(int academicYear, int semester, LocalDate today) {
+        LocalDate semesterStart = AcademicYearUtil.semesterStart(semester, academicYear);
+        LocalDate semesterEnd = AcademicYearUtil.semesterEnd(semester, academicYear);
+        LocalDate from = today.isAfter(semesterStart) ? today : semesterStart;
+        List<SpecialEventDtos.MovedPair> moved = new ArrayList<>();
+        if (from.isAfter(semesterEnd)) return 0;
+        for (SpecialEvent event : specialEventRepository.findByAcademicYearAndStartDateLessThanEqualAndEndDateGreaterThanEqual(
+                academicYear, semesterEnd, from)) {
+            if (event.getGroup() == null) continue;
+            LocalDate start = event.getStartDate().isAfter(from) ? event.getStartDate() : from;
+            LocalDate end = event.getEndDate().isBefore(semesterEnd) ? event.getEndDate() : semesterEnd;
+            displace(event, start, end, "system:events", moved, new ArrayList<>(), new ArrayList<>());
         }
-        return moved;
+        return moved.size();
     }
 
     @ScheduleWriteLock.Guarded
@@ -328,9 +332,19 @@ public class SpecialEventService {
         if (groupId != null && calendar.isGroupBlocked(groupId, toDate)) {
             throw new IllegalStateException("У группы в этот день экзамен или практика.");
         }
-        if (groupId != null && calendar.pairsOfGroup(groupId, toDate).contains(pairIdx)) {
-            throw new IllegalStateException("У группы уже есть пара в это время (" + toDate + ", "
-                    + (pairIdx + 1) + "-я пара).");
+        if (groupId != null) {
+            var group = load.getGroup();
+            var pairs = calendar.pairsOfGroup(groupId, toDate);
+            if (pairs.contains(pairIdx)) throw new IllegalStateException("У группы уже есть пара в это время.");
+            if (calendar.groupDayCount(groupId, toDate) >= GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) {
+                throw new IllegalStateException("У группы может быть не больше четырёх пар в день");
+            }
+            if (calendar.groupWeekCount(groupId, toDate) >= CalendarSlotFinder.weekCap(group)) {
+                throw new IllegalStateException("Достигнут недельный лимит группы");
+            }
+            int lunch = calendar.lunchSlots(group);
+            if ((lunch & (1 << pairIdx)) != 0) throw new IllegalStateException("Выбранное время пересекается с обедом группы");
+
         }
         if (calendar.isTeacherBusy(teacherId, toDate, pairIdx)) {
             throw new IllegalStateException("Преподаватель уже занят в это время (" + toDate + ", "
@@ -375,8 +389,21 @@ public class SpecialEventService {
         return specialEventRepository.findByGroupIdAndAcademicYear(groupId, academicYear);
     }
 
-    public List<UnresolvedReschedule> findUnresolved(Integer academicYear) {
-        return unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear);
+    @Transactional(readOnly = true)
+    public List<SpecialEventDtos.UnresolvedRow> findUnresolved(int academicYear) {
+        var items = unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear);
+        var undatedLoadIds = items.stream().filter(item -> item.getSemester() == null && item.getOriginalDate() == null)
+                .map(UnresolvedReschedule::getTeacherLoadId).filter(Objects::nonNull).collect(Collectors.toSet());
+        var loads = loadRepository.findAllById(undatedLoadIds).stream()
+                .filter(load -> Integer.valueOf(academicYear).equals(load.getAcademicYear()))
+                .collect(Collectors.toMap(TeacherLoad::getId, Function.identity()));
+        return items.stream().map(item -> {
+            TeacherLoad load = item.getTeacherLoadId() == null ? null : loads.get(item.getTeacherLoadId());
+            Integer semester = null;
+            if (item.belongsTo(1, load)) semester = 1;
+            else if (item.belongsTo(2, load)) semester = 2;
+            return SpecialEventDtos.UnresolvedRow.from(item, semester);
+        }).toList();
     }
 
     @ScheduleWriteLock.Guarded

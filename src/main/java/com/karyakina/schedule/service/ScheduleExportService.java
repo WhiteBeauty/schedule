@@ -3,6 +3,7 @@ package com.karyakina.schedule.service;
 import com.karyakina.schedule.domain.StudyGroup;
 import com.karyakina.schedule.dto.MonthEventDto;
 import com.karyakina.schedule.dto.MonthLessonDto;
+import com.karyakina.schedule.dto.SpecialEventDtos.UnresolvedRow;
 import com.karyakina.schedule.repository.StudyGroupRepository;
 import com.karyakina.schedule.service.generator.GenerationGrid;
 import com.karyakina.schedule.util.AcademicYearUtil;
@@ -102,6 +103,75 @@ public class ScheduleExportService {
             workbook.write(output);
             return output.toByteArray();
         }
+    }
+
+    public byte[] exportUnresolved(List<UnresolvedRow> rows) throws IOException {
+        try (XSSFWorkbook workbook = new XSSFWorkbook(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            var styles = new Styles(workbook);
+            writeUnresolvedSheet(workbook.createSheet("Не вставшие пары"), styles,
+                    rows.stream().filter(row -> !"HOURS".equals(row.kind())).toList());
+            writeUnresolvedSheet(workbook.createSheet("Часы до плана"), styles,
+                    rows.stream().filter(row -> "HOURS".equals(row.kind())).toList());
+            workbook.write(output);
+            return output.toByteArray();
+        }
+    }
+
+    private void writeUnresolvedSheet(Sheet sheet, Styles styles, List<UnresolvedRow> entries) {
+        String[] headers = {"Семестр", "Когда", "Время", "Дисциплина", "Группа", "Преподаватель", "Часы", "Единица", "Причина"};
+        int[] widths = {12, 21, 12, 34, 24, 28, 10, 12, 62};
+        Row header = sheet.createRow(0);
+        header.setHeightInPoints(23);
+        for (int col = 0; col < headers.length; col++) {
+            sheet.setColumnWidth(col, widths[col] * 256);
+            textCell(header, col, headers[col], styles.header);
+        }
+        var workbook = sheet.getWorkbook();
+        var formats = workbook.createDataFormat();
+        var dateStyle = workbook.createCellStyle();
+        dateStyle.cloneStyleFrom(styles.centered);
+        dateStyle.setDataFormat(formats.getFormat("dd.mm.yyyy"));
+        var timeStyle = workbook.createCellStyle();
+        timeStyle.cloneStyleFrom(styles.centered);
+        timeStyle.setDataFormat(formats.getFormat("hh:mm"));
+
+        int index = 1;
+        for (UnresolvedRow entry : entries) {
+            Row row = sheet.createRow(index++);
+            numberCell(row, 0, entry.semester(), styles.centered);
+            if (entry.originalDate() != null) {
+                Cell date = row.createCell(1);
+                date.setCellValue(entry.originalDate());
+                date.setCellStyle(dateStyle);
+            } else {
+                textCell(row, 1, "WEEKLY".equals(entry.kind()) ? "Каждую неделю" : "", styles.centered);
+            }
+            if (entry.originalStartTime() != null) {
+                Cell time = row.createCell(2);
+                time.setCellValue(entry.originalStartTime().toSecondOfDay() / 86400.0);
+                time.setCellStyle(timeStyle);
+            }
+            textCell(row, 3, entry.disciplineName(), styles.body);
+            textCell(row, 4, entry.groupName(), styles.body);
+            textCell(row, 5, entry.teacherName(), styles.body);
+            numberCell(row, 6, entry.hours(), styles.centered);
+            textCell(row, 7, "WEEKLY".equals(entry.kind()) ? "ч/нед" : "ч", styles.centered);
+            textCell(row, 8, entry.reason(), styles.body);
+            float height = 16;
+            for (int col : new int[]{3, 4, 5, 8}) {
+                height = Math.max(height, rowHeight(row.getCell(col).getStringCellValue(), sheet.getColumnWidthInPixels(col), false));
+            }
+            row.setHeightInPoints(height);
+        }
+        sheet.setDisplayGridlines(false);
+        sheet.createFreezePane(0, 1);
+        sheet.setAutoFilter(new CellRangeAddress(0, entries.size(), 0, headers.length - 1));
+    }
+
+    private static void numberCell(Row row, int col, Integer value, CellStyle style) {
+        Cell cell = row.createCell(col);
+        cell.setCellStyle(style);
+        if (value != null) cell.setCellValue(value);
     }
 
     private void buildWeek(Sheet sheet, Styles styles, List<LocalDate> days, List<StudyGroup> groups,

@@ -1,9 +1,11 @@
 package com.karyakina.schedule.dto;
 
+import com.karyakina.schedule.domain.UnresolvedReschedule;
 import lombok.Builder;
 import lombok.Data;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 
@@ -36,6 +38,18 @@ public class SpecialEventDtos {
         private String originalDayOfWeek;
         private LocalTime originalStartTime;
         private String reason;
+    }
+
+    public record UnresolvedRow(Long id, Long specialEventId, Long teacherLoadId, Long groupId,
+                                String groupName, String disciplineName, String teacherName, LocalDate originalDate,
+                                String originalDayOfWeek, LocalTime originalStartTime, Integer hours, String reason,
+                                Integer academicYear, Integer semester, LocalDateTime createdAt, String kind) {
+        public static UnresolvedRow from(UnresolvedReschedule item, Integer semester) {
+            return new UnresolvedRow(item.getId(), item.getSpecialEventId(), item.getTeacherLoadId(), item.getGroupId(),
+                    item.getGroupName(), item.getDisciplineName(), item.getTeacherName(), item.getOriginalDate(),
+                    item.getOriginalDayOfWeek(), item.getOriginalStartTime(), item.getHours(), item.getReason(),
+                    item.getAcademicYear(), semester, item.getCreatedAt(), item.getKind());
+        }
     }
 
     @Data

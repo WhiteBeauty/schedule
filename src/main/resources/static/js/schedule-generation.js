@@ -319,10 +319,17 @@
         }
         setBusy(false);
         state.committing = false;
+        if (result.metrics?.busy) {
+            commitBtn.disabled = false;
+            commitBtn.textContent = state.result?.successSchedule?.length ? 'Сохранить в расписание' : 'Сохранить не вставшие пары';
+            if (typeof showToast === 'function') showToast(result.warnings[0], 'warning');
+            showRunningAfterSave();
+            return;
+        }
         handleResult(result);
         refreshDraftButton();
         if (result.persisted && typeof showToast === 'function') {
-            let message = 'Расписание сохранено. Прошедшие пары и часы досчитываются в фоне, ход виден вверху.';
+            let message = 'Расписание сохранено. Вверху показан ход проверки пар по учебному плану.';
             if (result.metrics?.alreadySaved) {
                 message = 'Этот черновик уже был сохранён.';
             } else if (result.metrics?.savedPairs === 0) {

@@ -162,6 +162,12 @@ public class ScheduleGenerationController {
         return ResponseEntity.ok(generatorService.legacyResult(result));
     }
 
+    @ExceptionHandler(ScheduleWriteLock.Busy.class)
+    public ResponseEntity<GenerationResultDTO> busy(ScheduleWriteLock.Busy error) {
+        return ResponseEntity.status(409).body(new GenerationResultDTO(null, GenerationResultDTO.Status.FAILED, false,
+                List.of(), List.of(), List.of(error.getMessage()), java.util.Map.of("busy", 1)));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<GenerationResultDTO> handleAny(Exception e) {
         log.error("Ошибка в модуле автосоставления", e);

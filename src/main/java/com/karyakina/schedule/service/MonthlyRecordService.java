@@ -34,6 +34,7 @@ public class MonthlyRecordService {
     private final ScheduleRepository scheduleRepository;
     private final LessonInstanceRepository instanceRepository;
     private final HourAccountingService accounting;
+    private final java.time.Clock clock;
 
     public List<MonthlyRecord> findByLoad(Long loadId) {
         return repository.findByTeacherLoadId(loadId);
@@ -66,6 +67,13 @@ public class MonthlyRecordService {
             if (rec.getChangedBy() != null) agg.setChangedBy(rec.getChangedBy());
         }
         List<MonthlyRecord> result = new ArrayList<>(byMonth.values());
+        LocalDate today = LocalDate.now(clock);
+        for (MonthlyRecord record : result) {
+            if (!AcademicYearUtil.accountingMonthStarted(record.getYear(), record.getMonth(), today)) {
+                record.setConductedHours(0);
+                record.setAdjustedHours(null);
+            }
+        }
         result.sort((a, b) -> {
             int y = Integer.compare(a.getYear(), b.getYear());
             return y != 0 ? y : Integer.compare(academicOrder(a.getMonth()), academicOrder(b.getMonth()));
@@ -83,8 +91,8 @@ public class MonthlyRecordService {
             int delta = adjustedHours - rec.getConductedHoursOrZero();
             TeacherLoad load = rec.getTeacherLoad();
             int month = rec.getMonth();
-            int semester = month >= 9 ? 1 : month <= 6 ? 2 : 0;
-            accounting.requireAdditionalCredit(load, semester, delta);
+            accounting.requireStartedMonth(load, month, delta);
+            accounting.requireAdditionalCredit(load, AcademicYearUtil.semesterOfMonth(month), delta);
             load.setReadHours(Math.max(0, nz(load.getReadHours()) + delta));
             loadRepository.save(load);
             rec.setConductedHours(adjustedHours);

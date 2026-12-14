@@ -325,7 +325,7 @@ public class SickLeaveReschedulingService {
         LocalDate from = sickLeave.getEndDate().plusDays(1);
         LocalDate until = AcademicYearUtil.semesterEnd(semester, academicYear);
         CalendarSlotFinder.Outcome outcome = calendar.find(new CalendarSlotFinder.Request(load, teacher.getId(),
-                from, until, semester, original.getClassroom(), GenerationGrid.pairIndex(original.getStartTime()), true));
+                from, until, semester, original.getClassroom(), GenerationGrid.pairIndex(original.getStartTime())));
         if (!outcome.found()) {
             failure[0] = outcome.diagnostics().describe(CalendarSlotFinder.weekCap(load.getGroup()));
             return null;
@@ -334,9 +334,7 @@ public class SickLeaveReschedulingService {
         LocalDate date = slot.date();
         LocalTime start = GenerationGrid.start(slot.pairIdx());
         if (slot.createsWindow()) {
-            failure[0] = "Внимание: " + (load.getDiscipline() != null ? load.getDiscipline().getName() : "пара")
-                    + " (группа " + load.getGroup().getName() + ") перенесена на " + date + ", "
-                    + (slot.pairIdx() + 1) + "-я пара — у группы в этот день будет окно, без окна места не нашлось.";
+            failure[0] = "Окно у группы " + load.getGroup().getName() + " · " + date + ". Для переноса не нашлось места без окна.";
         }
         LocalTime end = GenerationGrid.endForHours(slot.pairIdx(), instance.getDurationHours());
         String room = slot.room();
@@ -368,7 +366,7 @@ public class SickLeaveReschedulingService {
                 + ". Было: " + instance.getLessonDate() + " " + original.getStartTime()
                 + ". Стало: " + date + " " + start + ", ауд. " + room
                 + ". Причина — отсутствие преподавателя (" + reasonLabel(sickLeave) + ")."
-                + (slot.createsWindow() ? " Без окна у группы поставить не удалось." : "");
+                + (slot.createsWindow() ? " У группы появится окно." : "");
 
         notificationService.notifyTeacher(teacher, Notification.Type.SCHEDULE_CHANGED,
                 "Ваша пара перенесена на " + date, message, null);

@@ -34,7 +34,7 @@ public record SolverConfig(
         academicHoursPerPair = clamp(academicHoursPerPair, 1, 4);
         maxSameSubjectInRow = clamp(maxSameSubjectInRow, 1, GenerationGrid.pairsPerDay());
         maxSameSubjectPerDay = clamp(maxSameSubjectPerDay, 1, GenerationGrid.pairsPerDay());
-        maxPairsPerDayGroup = clamp(maxPairsPerDayGroup, 1, GenerationGrid.pairsPerDay());
+        maxPairsPerDayGroup = clamp(maxPairsPerDayGroup, 1, GenerationGrid.MAX_GROUP_PAIRS_PER_DAY);
         maxWeeklyHoursPerSubjectPerGroup = clamp(maxWeeklyHoursPerSubjectPerGroup, 2, 200);
         restarts = clamp(restarts, 1, 100);
         localSearchIterations = clamp(localSearchIterations, 0, 200_000);
@@ -44,7 +44,7 @@ public record SolverConfig(
     }
 
     public static SolverConfig defaults() {
-        return new SolverConfig(2, 2, 2, 5, 8, 30, 60000, 20260501L, Weights.defaults());
+        return new SolverConfig(2, 2, 2, GenerationGrid.MAX_GROUP_PAIRS_PER_DAY, 8, 30, 60000, 20260501L, Weights.defaults());
     }
 
     public int hoursToPairs(int academicHours) {

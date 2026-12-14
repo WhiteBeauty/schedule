@@ -1,17 +1,21 @@
 package com.karyakina.schedule.web;
 
 import com.karyakina.schedule.domain.SpecialEvent;
-import com.karyakina.schedule.domain.UnresolvedReschedule;
 import com.karyakina.schedule.domain.User;
 import com.karyakina.schedule.dto.SpecialEventDtos;
 import com.karyakina.schedule.repository.UserRepository;
+import com.karyakina.schedule.service.ScheduleExportService;
 import com.karyakina.schedule.service.SpecialEventService;
 import com.karyakina.schedule.util.AcademicYearUtil;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
+import java.io.IOException;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -22,6 +26,7 @@ import java.util.Map;
 public class SpecialEventController {
 
     private final SpecialEventService specialEventService;
+    private final ScheduleExportService scheduleExportService;
     private final UserRepository userRepository;
 
     public record AssignRequest(
@@ -98,10 +103,22 @@ public class SpecialEventController {
     }
 
     @GetMapping("/unresolved")
-    public ResponseEntity<List<UnresolvedReschedule>> unresolved(
+    public ResponseEntity<List<SpecialEventDtos.UnresolvedRow>> unresolved(
             @RequestParam(required = false) Integer academicYear) {
         Integer year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
         return ResponseEntity.ok(specialEventService.findUnresolved(year));
+    }
+
+    @GetMapping("/unresolved/export")
+    public ResponseEntity<byte[]> exportUnresolved(@RequestParam(required = false) Integer academicYear) throws IOException {
+        int year = academicYear != null ? academicYear : AcademicYearUtil.getCurrentAcademicYearStart();
+        byte[] file = scheduleExportService.exportUnresolved(specialEventService.findUnresolved(year));
+        String disposition = ContentDisposition.attachment().filename("unplaced_lessons_" + year + "-" + (year + 1) + ".xlsx")
+                .build().toString();
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+                .header(HttpHeaders.CONTENT_DISPOSITION, disposition)
+                .body(file);
     }
 
     @DeleteMapping("/unresolved/{id}")

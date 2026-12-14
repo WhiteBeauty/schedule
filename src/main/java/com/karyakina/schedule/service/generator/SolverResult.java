@@ -28,7 +28,7 @@ public record SolverResult(
         GROUP_BUSY("у группы нет свободных слотов в сетке"),
         TEACHER_BUSY("преподаватель занят во всех подходящих слотах"),
         TEACHER_UNAVAILABLE("у преподавателя в свободные слоты выходной, запрещённая пара или уже набрано дней в неделю"),
-        GROUP_DAY_LIMIT("превышен лимит пар в день у группы"),
+        GROUP_DAY_LIMIT("у группы уже четыре пары в день"),
         GROUP_WEEK_LIMIT("превышен недельный лимит пар у группы"),
         NO_ROOM("подходящие аудитории заняты во все проверенные слоты"),
         NO_SUITABLE_ROOM_AT_ALL("нет вообще ни одной аудитории с достаточной вместимостью и допуском к этому предмету"),
@@ -82,6 +82,9 @@ public record SolverResult(
         }
         int mine = missingPairs();
         int theirs = other.missingPairs();
-        return mine != theirs ? mine < theirs : penalty < other.penalty();
+        if (mine != theirs) return mine < theirs;
+        int windows = metrics.getOrDefault("groupGaps", 0);
+        int otherWindows = other.metrics.getOrDefault("groupGaps", 0);
+        return windows != otherWindows ? windows < otherWindows : penalty < other.penalty();
     }
 }

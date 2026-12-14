@@ -76,7 +76,7 @@ public final class OccupancyIndex {
         if (room != null && room.capacity() > 0 && group.studentCount() > room.capacity()) {
             return Violation.ROOM_CAPACITY;
         }
-        if (dayCount(groupDayCount, group.id(), dayIdx) >= group.maxPairsPerDay()) {
+        if (dayCount(groupDayCount, group.id(), dayIdx) >= Math.min(group.maxPairsPerDay(), config.maxPairsPerDayGroup())) {
             return Violation.GROUP_DAY_LIMIT;
         }
         if (group.maxWeeklyPairs() > 0 && weekPairsGroup(group.id()) >= group.maxWeeklyPairs()) {

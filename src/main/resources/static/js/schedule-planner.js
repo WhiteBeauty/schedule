@@ -82,7 +82,9 @@
         try {
             const p = await api('/api/desk/moves/preview', t.move);
             if (sequence !== previewSeq) return;
-            impact.textContent = p.gaps.map(g => g.person + ' · окна ' + g.before + ' → ' + g.after).join(' / ');
+            const teacherImpact = p.gaps.map(g => g.person + ' · окна ' + g.before + ' → ' + g.after);
+            const groupImpact = (p.groupGaps || []).map(g => g.group + ' · ' + g.date + ' · окна ' + g.before + ' → ' + g.after);
+            impact.textContent = [...groupImpact, ...teacherImpact].join(' / ');
             const title = document.createElement('h3'); title.textContent = 'Сравнение перед публикацией'; preview.append(title);
             for (const c of p.changes) {
                 const line = document.createElement('p');

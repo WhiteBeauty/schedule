@@ -12,6 +12,9 @@ import java.util.stream.Collectors;
 
 public final class GenerationGrid {
 
+    public static final int MAX_GROUP_PAIRS_PER_DAY = 4;
+    public static final int MAX_GROUP_PAIRS_PER_WEEK = MAX_GROUP_PAIRS_PER_DAY * 5;
+
     public static final DayOfWeek[] WORK_DAYS = {
             DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY,
             DayOfWeek.THURSDAY, DayOfWeek.FRIDAY
@@ -144,6 +147,21 @@ public final class GenerationGrid {
                                         .map(d -> d.trim().toLowerCase())
                                         .collect(Collectors.toUnmodifiableSet())))
                 .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    public static int slotsBetween(LocalTime start, LocalTime end) {
+        if (start == null || end == null) return 0;
+        int slots = 0;
+        for (int pair = 0; pair < pairsPerDay(); pair++) {
+            if (start.isBefore(end(pair)) && start(pair).isBefore(end)) slots |= 1 << pair;
+        }
+        return slots;
+    }
+
+    public static int windows(int occupied, int lunch) {
+        if (occupied == 0) return 0;
+        int span = (Integer.highestOneBit(occupied) << 1) - Integer.lowestOneBit(occupied);
+        return span & ~(occupied | lunch);
     }
 
     public static boolean overlapsLunch(int pairIdx, LocalTime lunchStart, LocalTime lunchEnd) {

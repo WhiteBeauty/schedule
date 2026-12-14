@@ -5,6 +5,8 @@ import com.karyakina.schedule.domain.SickLeave;
 import com.karyakina.schedule.domain.TeacherLoad;
 import com.karyakina.schedule.domain.LessonInstance;
 import com.karyakina.schedule.domain.SpecialEvent;
+import com.karyakina.schedule.dto.MonthLessonDto;
+import com.karyakina.schedule.service.generator.GenerationGrid;
 import com.karyakina.schedule.repository.ScheduleRepository;
 import com.karyakina.schedule.repository.SickLeaveRepository;
 import com.karyakina.schedule.repository.TeacherLoadRepository;
@@ -61,7 +63,7 @@ public class ScheduleService {
     private String autoDeductCron;
 
     private final ReentrantLock deductLock = new ReentrantLock();
-    private final Set<Integer> checkedCompletedYears = new HashSet<>();
+    private final Set<SemesterRun> checkedCompletedTerms = new HashSet<>();
     private final Map<Integer, Map<Integer, HourChanges>> unprocessedChanges = new HashMap<>();
 
     public List<Schedule> findByYear(Integer year) {
@@ -110,8 +112,8 @@ public class ScheduleService {
             }
         }
         var published = calendar.getRange(first, last, year, null, null, false).lessons();
-        java.util.Map<LocalDate, List<com.karyakina.schedule.dto.MonthLessonDto>> days = new java.util.HashMap<>();
-        java.util.Map<Integer, Integer> groupWeeks = new java.util.HashMap<>();
+        Map<LocalDate, List<MonthLessonDto>> days = new HashMap<>();
+        Map<Integer, Integer> groupWeeks = new HashMap<>();
         Long groupId = load.getGroup().getId();
         for (var lesson : published) {
             if (excludedId != null && excludedId.equals(lesson.scheduleId())) continue;
@@ -121,10 +123,15 @@ public class ScheduleService {
         for (LocalDate date = first.with(java.time.temporal.TemporalAdjusters.nextOrSame(proposed.getDayOfWeek()));
              !date.isAfter(last); date = date.plusWeeks(1)) {
             if (AcademicYearUtil.isVacation(date) || !ScheduleOccurrence.occursOn(proposed, date, year)) continue;
+            var lessons = days.getOrDefault(date, List.of());
+            long groupDayCount = lessons.stream().filter(lesson -> groupId.equals(lesson.groupId())).count();
+            if (groupDayCount >= GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) {
+                throw new IllegalStateException("У группы может быть не больше четырёх пар в день");
+            }
             if (groupWeeks.getOrDefault(AcademicYearUtil.academicWeek(date, year), 0) >= CalendarSlotFinder.weekCap(load.getGroup())) {
                 throw new IllegalStateException("Достигнут недельный лимит группы");
             }
-            for (var other : days.getOrDefault(date, List.of())) {
+            for (var other : lessons) {
                 if (!ScheduleOccurrence.overlaps(proposed.getStartTime(), proposed.getEndTime(),
                         LocalTime.parse(other.startTime()), LocalTime.parse(other.endTime()))) continue;
                 if (groupId.equals(other.groupId())) throw new IllegalStateException("У группы уже есть пара в это время");
@@ -315,20 +322,28 @@ public class ScheduleService {
     // два списания сразу создавали одни и те же занятия поэтому по одному и каждый день в своей транзакции
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void autoDeductHours(Integer academicYear) {
+        autoDeductHours(academicYear, null);
+    }
+
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void autoDeductHours(Integer academicYear, Integer semester) {
         deductLock.lock();
         try {
-            deductLocked(academicYear);
+            deductLocked(academicYear, semester);
         } finally {
             deductLock.unlock();
         }
     }
 
-    private void deductLocked(int academicYear) {
+    private record SemesterRun(int academicYear, int semester) {
+    }
+
+    private void deductLocked(int academicYear, Integer semester) {
         var now = java.time.LocalDateTime.now(clock);
         LocalDate today = now.toLocalDate();
-        LocalDate from = AcademicYearUtil.semesterStart(1, academicYear);
-        LocalDate yearEnd = AcademicYearUtil.semesterEnd(2, academicYear);
-        LocalDate until = today.isBefore(yearEnd) ? today : yearEnd;
+        LocalDate from = AcademicYearUtil.semesterStart(semester == null ? 1 : semester, academicYear);
+        LocalDate periodEnd = AcademicYearUtil.semesterEnd(semester == null ? 2 : semester, academicYear);
+        LocalDate until = today.isBefore(periodEnd) ? today : periodEnd;
         if (until.isBefore(from)) return;
 
         TransactionTemplate tx = new TransactionTemplate(transactionManager);
@@ -355,14 +370,18 @@ public class ScheduleService {
                 break;
             }
         }
-        for (var entry : List.copyOf(changesByTerm.entrySet())) {
-            var changes = entry.getValue();
-            recalculation.afterAccounting(academicYear, entry.getKey(), changes.credited(), changes.capped());
-            changesByTerm.remove(entry.getKey());
-        }
-        if (academicYear == AcademicYearUtil.academicYearOf(today) && !checkedCompletedYears.contains(academicYear)) {
-            recalculation.recheckCompleted(academicYear, AcademicYearUtil.semesterOfDate(today));
-            checkedCompletedYears.add(academicYear);
+        if (semester == null) {
+            for (var entry : List.copyOf(changesByTerm.entrySet())) {
+                var changes = entry.getValue();
+                recalculation.afterAccounting(academicYear, entry.getKey(), changes.credited(), changes.capped());
+                changesByTerm.remove(entry.getKey());
+            }
+            int activeSemester = AcademicYearUtil.semesterOfDate(today);
+            var active = new SemesterRun(academicYear, activeSemester);
+            if (activeSemester != 0 && academicYear == AcademicYearUtil.academicYearOf(today) && !checkedCompletedTerms.contains(active)) {
+                recalculation.recheckCompleted(academicYear, activeSemester);
+                checkedCompletedTerms.add(active);
+            }
         }
         if (confirmed > 0 || cancelled > 0) {
             log.info("Автосписание (год {}, с {} по {}): вычитано пар {}, отменено {}", academicYear, from, until, confirmed, cancelled);
@@ -457,7 +476,7 @@ public class ScheduleService {
         }
         try {
             log.info("Running scheduled auto-deduct hours...");
-            deductLocked(AcademicYearUtil.academicYearOf(LocalDate.now(clock)));
+            deductLocked(AcademicYearUtil.academicYearOf(LocalDate.now(clock)), null);
             log.info("Auto-deduct completed successfully");
         } catch (Exception e) {
             log.error("Error during auto-deduct: {}", e.getMessage(), e);

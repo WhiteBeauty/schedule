@@ -35,6 +35,7 @@ public class SchedulePaceService {
     private final PaceAdjustmentSuggestionRepository suggestionRepository;
     private final NotificationRepository notificationRepository;
     private final SettingsService settingsService;
+    private final java.time.Clock clock;
     private final LessonInstanceService lessonInstanceService;
     private final HoursRecalculationService hoursRecalculationService;
     private final HourAccountingService hourAccountingService;
@@ -50,8 +51,10 @@ public class SchedulePaceService {
         }
         log.info("Running scheduled schedule pace check...");
         try {
-            int academicYear = AcademicYearUtil.getCurrentAcademicYearStart();
-            int semester = AcademicYearUtil.getCurrentSemester();
+            LocalDate today = LocalDate.now(clock);
+            int academicYear = AcademicYearUtil.academicYearOf(today);
+            int semester = AcademicYearUtil.semesterOfDate(today);
+            if (semester == 0) return;
             HoursRecalculationService.Result result = hoursRecalculationService.recalculate(
                     academicYear, semester, null, false);
             for (TeacherLoad load : loadRepository.findByAcademicYear(academicYear)) {
@@ -79,12 +82,15 @@ public class SchedulePaceService {
     @ScheduleWriteLock.Guarded
     @Transactional
     public List<PaceAdjustmentSuggestion> checkPace(int academicYear, int semester) {
-        List<PaceAdjustmentSuggestion> created = new ArrayList<>();
-        LocalDate today = LocalDate.now();
-        int currentWeek = lessonInstanceService.computeAcademicWeek(today, academicYear);
+        LocalDate today = LocalDate.now(clock);
         LocalDate semesterEnd = AcademicYearUtil.semesterEnd(semester, academicYear);
-        int semesterEndWeek = lessonInstanceService.computeAcademicWeek(semesterEnd, academicYear);
-        int remainingWeeks = Math.max(1, semesterEndWeek - currentWeek + 1);
+        if (today.isBefore(AcademicYearUtil.semesterStart(semester, academicYear)) || today.isAfter(semesterEnd)) return List.of();
+
+        List<PaceAdjustmentSuggestion> created = new ArrayList<>();
+        int currentWeek = lessonInstanceService.computeAcademicWeek(today, academicYear);
+        double remainingWeeks = Math.max(1.0, AcademicYearUtil.teachingDays(today, semesterEnd)
+                / (double) com.karyakina.schedule.service.generator.GenerationGrid.days());
+        var progress = hourAccountingService.progressToDate(academicYear, semester, null);
 
         SolverConfig config = SolverConfig.defaults();
 
@@ -117,8 +123,10 @@ public class SchedulePaceService {
                 continue;
             }
 
-            double actualHoursToDate = hourAccountingService.conductedInSemester(load, semester, today);
-            double expectedHoursToDate = expectedHoursToDate(plannedSemesterHours, semester, academicYear, currentWeek);
+            var current = progress.get(loadId);
+            if (current == null) continue;
+            double actualHoursToDate = current.readHours();
+            double expectedHoursToDate = current.expectedHours();
 
             double remainingHours = Math.max(0, plannedSemesterHours - actualHoursToDate);
             int suggestedWeeklyPairs = (int) Math.round(
@@ -131,7 +139,7 @@ public class SchedulePaceService {
 
             String reason = String.format(Locale.ROOT,
                     "%s у группы %s (%s): проведено %.0f из %d ч плана на семестр, ожидалось к этой неделе "
-                            + "~%.0f ч. При текущем темпе (%d пар/нед) на оставшиеся %d нед. останется "
+                            + "~%.0f ч. При текущем темпе (%d пар/нед) на оставшиеся %.1f учебных нед. останется "
                             + "%s часов, чем нужно по плану. Рекомендуемый темп: %d пар/нед, с %d-й недели.%s",
                     load.getDiscipline().getName(), load.getGroup().getName(), load.getTeacher() != null
                             ? load.getTeacher().getFullName() : "преподаватель не назначен",
@@ -211,14 +219,6 @@ public class SchedulePaceService {
         suggestion.setStatus(PaceAdjustmentSuggestion.Status.DECLINED);
         suggestion.setResolvedAt(LocalDateTime.now());
         return suggestionRepository.save(suggestion);
-    }
-
-    private double expectedHoursToDate(int plannedSemesterHours, int semester, int academicYear, int currentWeek) {
-        LocalDate semesterStart = AcademicYearUtil.semesterStart(semester, academicYear);
-        int semesterStartWeek = lessonInstanceService.computeAcademicWeek(semesterStart, academicYear);
-        int totalWeeks = AcademicYearUtil.getSemesterWeeks(semester, academicYear);
-        int weeksElapsed = Math.max(0, Math.min(totalWeeks, currentWeek - semesterStartWeek + 1));
-        return plannedSemesterHours * ((double) weeksElapsed / totalWeeks);
     }
 
     private int nz(Integer v) {

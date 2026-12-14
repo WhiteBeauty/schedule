@@ -75,9 +75,9 @@
                     <div class="table-scroll">
                         <table class="table" style="width:100%; font-size:0.85rem;">
                             <thead>
-                            <tr><th>Когда</th><th>Дисциплина</th><th>Группа</th><th>Преподаватель</th><th>Часы</th><th>Причина</th><th></th></tr>
+                            <tr><th>Когда</th><th>Семестр</th><th>Дисциплина</th><th>Группа</th><th>Преподаватель</th><th>Часы</th><th>Причина</th><th></th></tr>
                             </thead>
-                            <tbody id="unresolvedCloudBody"><tr><td colspan="7" class="text-muted">Загрузка…</td></tr></tbody>
+                            <tbody id="unresolvedCloudBody"><tr><td colspan="8" class="text-muted">Загрузка…</td></tr></tbody>
                         </table>
                     </div>
                     <h4 style="margin:1.25rem 0 0.4rem;">Часы, которые не встали</h4>
@@ -97,6 +97,7 @@
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-ghost" type="button" onclick="closeUnresolvedCloudModal()">Закрыть</button>
+                    <a class="btn btn-primary" id="unresolvedDownload" style="display:none;">Скачать Excel</a>
                 </div>
             </div>
         </div>
@@ -214,13 +215,14 @@
             }
 
             function resolveAcademicYearForSpecialEvent() {
-                if (typeof window.DEFAULT_ACADEMIC_YEAR !== 'undefined') {
-                    return window.DEFAULT_ACADEMIC_YEAR;
-                }
+                const selectedYear = document.getElementById('yearSelect')?.value;
+                if (selectedYear) return Number(selectedYear);
                 if (typeof calendarYear !== 'undefined' && typeof calendarMonth !== 'undefined') {
-                    return calendarMonth >= 9 ? calendarYear : calendarYear - 1;
+                    return calendarMonth >= 7 ? calendarYear : calendarYear - 1;
                 }
-                return new Date().getFullYear();
+                if (typeof window.DEFAULT_ACADEMIC_YEAR !== 'undefined') return window.DEFAULT_ACADEMIC_YEAR;
+                const today = new Date();
+                return today.getFullYear() - (today.getMonth() < 6 ? 1 : 0);
             }
 
             function refreshAfterSpecialEvent() {
@@ -346,18 +348,26 @@
                 document.getElementById('unresolvedCloudModal').classList.remove('active');
             }
 
+            let unresolvedRequest = 0;
+
             async function loadUnresolvedCloud() {
+                const request = ++unresolvedRequest;
+                const params = new URLSearchParams({academicYear: resolveAcademicYearForSpecialEvent()});
+                const download = document.getElementById('unresolvedDownload');
+                download.style.display = 'none';
                 const pairsBody = document.getElementById('unresolvedCloudBody');
                 const hoursBody = document.getElementById('unresolvedHoursBody');
                 const summary = document.getElementById('unresolvedSummary');
                 const byTeacher = document.getElementById('unresolvedHoursByTeacher');
-                pairsBody.innerHTML = '<tr><td colspan="7" class="text-muted">Загрузка…</td></tr>';
+                pairsBody.innerHTML = '<tr><td colspan="8" class="text-muted">Загрузка…</td></tr>';
                 hoursBody.innerHTML = '';
                 summary.textContent = '';
                 byTeacher.textContent = '';
                 try {
-                    const res = await fetch('/api/special-events/unresolved?academicYear=' + resolveAcademicYearForSpecialEvent());
+                    const res = await fetch('/api/special-events/unresolved?' + params);
+                    if (!res.ok) throw Error();
                     const items = await res.json();
+                    if (request !== unresolvedRequest) return;
                     const pairs = items.filter(u => u.kind !== 'HOURS');
                     const hours = items.filter(u => u.kind === 'HOURS');
                     const pairHours = pairs.filter(u => u.kind === 'PAIR').reduce((sum, u) => sum + (u.hours || 0), 0);
@@ -367,10 +377,11 @@
                             + ' · не хватает часов до плана: ' + missingHours + ' ч'
                         : 'Пусто — всё встало';
 
-                    pairsBody.innerHTML = pairs.length ? '' : '<tr><td colspan="7" class="text-muted">Нет</td></tr>';
+                    pairsBody.innerHTML = pairs.length ? '' : '<tr><td colspan="8" class="text-muted">Нет</td></tr>';
                     pairs.forEach(u => {
                         const tr = document.createElement('tr');
                         tr.innerHTML = '<td>' + unresolvedWhen(u) + '</td>' +
+                            '<td>' + (u.semester ?? '—') + '</td>' +
                             '<td>' + escapeHtmlSafe(u.disciplineName) + '</td>' +
                             '<td>' + escapeHtmlSafe(u.groupName) + '</td>' +
                             '<td>' + escapeHtmlSafe(u.teacherName) + '</td>' +
@@ -406,13 +417,17 @@
                             .sort((a, b) => totals[b] - totals[a])
                             .map(name => name + ' — ' + totals[name] + ' ч').join(', ');
                     }
-                } catch (e) {
-                    pairsBody.innerHTML = '<tr><td colspan="7" class="text-danger">Не удалось загрузить</td></tr>';
+                    download.href = '/api/special-events/unresolved/export?' + params;
+                    download.style.display = '';
+                } catch {
+                    if (request === unresolvedRequest) {
+                        pairsBody.innerHTML = '<tr><td colspan="8" class="text-danger">Не удалось загрузить</td></tr>';
+                    }
                 }
             }
 
             function unresolvedWhen(u) {
-                if (u.kind === 'WEEKLY') return 'каждую неделю' + (u.semester ? ', ' + u.semester + ' семестр' : '');
+                if (u.kind === 'WEEKLY') return 'каждую неделю';
                 if (!u.originalDate) return '—';
                 const d = u.originalDate.split('-');
                 const time = u.originalStartTime ? ', ' + String(u.originalStartTime).substring(0, 5) : '';

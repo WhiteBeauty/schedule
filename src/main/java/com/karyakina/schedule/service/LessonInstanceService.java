@@ -116,7 +116,7 @@ public class LessonInstanceService {
         LessonInstance instance = instanceRepository.findById(instanceId)
                 .orElseThrow(() -> new RuntimeException("Занятие не найдено: " + instanceId));
 
-        if (isCredited(instance)) return instance;
+        if (isCredited(instance) || !hasEnded(instance, LocalDateTime.now(clock))) return instance;
         boolean replacement = instance.getStatus() == LessonInstance.Status.REPLACED;
         if (!replacement && instance.getStatus() != LessonInstance.Status.PLANNED) return instance;
 
@@ -170,11 +170,13 @@ public class LessonInstanceService {
 
     @ScheduleWriteLock.Guarded
     @Transactional
-    public LessonInstance removeSurplus(Long instanceId, boolean completed) {
-        LessonInstance instance = cancelInstance(instanceId, removalReason(completed),
-                "system:recalculation");
-        instance.setRemovedByRecalculation(true);
-        return instance;
+    public LessonInstance cancelOccurrence(Schedule schedule, LocalDate date, LessonInstance known, String reason, boolean hide) {
+        var load = schedule.getTeacherLoad();
+        LessonInstance instance = known == null ? LessonInstance.builder()
+                .schedule(schedule).lessonDate(date).academicYear(schedule.getAcademicYear())
+                .teacherLoad(load).originalTeacher(load.getTeacher()).actualTeacher(load.getTeacher())
+                .durationHours(HourAccountingService.pairHours(schedule)).build() : known;
+        return cancel(instance, reason, "system:recalculation", hide);
     }
 
     @ScheduleWriteLock.Guarded
@@ -182,15 +184,17 @@ public class LessonInstanceService {
     public LessonInstance cancelInstance(Long instanceId, String note, String changedBy) {
         LessonInstance instance = instanceRepository.findById(instanceId)
                 .orElseThrow(() -> new RuntimeException("Занятие не найдено: " + instanceId));
+        return cancel(instance, note, changedBy, null);
+    }
 
+    private LessonInstance cancel(LessonInstance instance, String note, String changedBy, Boolean removed) {
         if (isCredited(instance)) {
             subtractHours(instance.getTeacherLoad(), instance.getDurationHours(), instance.getLessonDate(),
                     "Отмена пары от " + instance.getLessonDate() + (note != null ? ": " + note : ""), changedBy);
         }
-
         instance.setStatus(LessonInstance.Status.CANCELLED);
-        instance.setRemovedByRecalculation(null);
-        instance.setCancelledAt(LocalDateTime.now());
+        instance.setRemovedByRecalculation(removed);
+        instance.setCancelledAt(LocalDateTime.now(clock));
         instance.setNote(note);
         return instanceRepository.save(instance);
     }
@@ -335,7 +339,8 @@ public class LessonInstanceService {
         LocalDate today = LocalDate.now(clock);
         int delta = newReadHours - (load.getReadHours() == null ? 0 : load.getReadHours());
         if (delta == 0) return;
-        accounting.requireAdditionalCredit(load, AcademicYearUtil.semesterOfDate(today), delta);
+        accounting.requireStartedMonth(load, today.getMonthValue(), delta);
+        accounting.requireAdditionalCredit(load, AcademicYearUtil.semesterOfMonth(today.getMonthValue()), delta);
         load.setReadHours(Math.max(0, newReadHours));
         loadRepository.save(load);
         upsertMonthly(load, today.getMonthValue(), delta, "Ручная корректировка вычитанных часов", changedBy);

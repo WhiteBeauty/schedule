@@ -31,6 +31,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -43,8 +44,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import com.karyakina.schedule.util.AcademicYearUtil;
+import com.karyakina.schedule.util.ScheduleOccurrence;
 
 @Service
 @RequiredArgsConstructor
@@ -65,9 +68,9 @@ public class ScheduleGeneratorService {
     private final TarificationRepository tarificationRepository;
     private final UnresolvedRescheduleRepository unresolvedRescheduleRepository;
     private final com.karyakina.schedule.repository.SpecialEventRepository specialEventRepository;
+    private final GroupWindowService groupWindows;
 
     private static final int APPROX_WEEKS_PER_YEAR = 36;
-    private static final int DEFAULT_GROUP_MAX_PAIRS_PER_DAY = 5;
     private static final int GROUP_MAX_WEEKLY_PAIRS = 18;
 
     @ScheduleWriteLock.Guarded
@@ -134,7 +137,6 @@ public class ScheduleGeneratorService {
                 session.getBaseFingerprint() != null && session.getBaseFingerprint() != inputFingerprint(session, existing), draftVersion(session));
     }
 
-    @ScheduleWriteLock.Guarded
     public boolean discardDraft(String id) {
         var session = sessionStore.find(id).orElse(null);
         if (session == null) return true;
@@ -166,7 +168,7 @@ public class ScheduleGeneratorService {
         return result;
     }
 
-    @ScheduleWriteLock.Guarded
+    @Transactional(readOnly = true)
     public GenerationResultDTO applyDecisions(String sessionId, List<ResolutionDecision> decisions, String adminName) {
         GenerationSessionStore.Session session = sessionStore.find(sessionId).orElse(null);
         if (session == null) {
@@ -209,6 +211,9 @@ public class ScheduleGeneratorService {
         }
         // двойное нажатие сохранить не должно записать пары дважды
         synchronized (session) {
+            if (sessionStore.find(sessionId).isEmpty()) {
+                return GenerationResultDTO.failed(sessionId, MissingResourceRequest.technical("Черновик удалён или истёк."));
+            }
             if (!session.isPersisted() && version != null && !version.equals(draftVersion(session))) {
                 return rebuiltBecauseChanged(session, adminName);
             }
@@ -234,8 +239,8 @@ public class ScheduleGeneratorService {
             if (draft.isEmpty() && !hasUnplaced) {
                 return run(session, adminName);
             }
-            if (session.getBaseFingerprint() != null && session.getBaseFingerprint()
-                    != inputFingerprint(session, existingFor(session, session.getAcademicYear(), resolveSemester(session)))) {
+            List<Schedule> existing = existingFor(session, session.getAcademicYear(), resolveSemester(session));
+            if (session.getBaseFingerprint() != null && session.getBaseFingerprint() != inputFingerprint(session, existing)) {
                 return rebuiltBecauseChanged(session, adminName);
             }
             Map<Long, TeacherLoad> loadsById = loadsByIds(draft.stream().map(SolverResult.PlacedPair::loadId).toList());
@@ -262,6 +267,7 @@ public class ScheduleGeneratorService {
                         .build());
             }
             scheduleRepository.saveAll(created);
+            checkDatedLessons(session, existing, created);
             log.info("Автосоставление {}: сохранено {} пар (год {}, семестр {}), администратор {}", session.getId(),
                     created.size(), session.getAcademicYear(), resolveSemester(session), adminName);
             recalculateMonthlyRecords(created, session.getAcademicYear());
@@ -294,6 +300,27 @@ public class ScheduleGeneratorService {
             return GenerationResultDTO.failed(session.getId(), MissingResourceRequest.technical(
                     "Расписание не сохранено: " + describe(e) + ". Черновик остался в силе, изменения не применены."));
         }
+    }
+
+    private void checkDatedLessons(GenerationSessionStore.Session session, List<Schedule> existing, List<Schedule> created) {
+        if (created.isEmpty()) return;
+        var addedByGroup = created.stream().collect(Collectors.groupingBy(row -> row.getTeacherLoad().getGroup().getId()));
+        Map<Long, Set<LocalDate>> days = new HashMap<>();
+        for (Schedule row : existing) {
+            if (row.getAcademicWeek() == null || row.getTeacherLoad() == null || row.getTeacherLoad().getGroup() == null) continue;
+            Long group = row.getTeacherLoad().getGroup().getId();
+            if (addedByGroup.getOrDefault(group, List.of()).stream().anyMatch(added -> added.getDayOfWeek() == row.getDayOfWeek())) {
+                LocalDate date = ScheduleOccurrence.dateOf(row.getAcademicYear(), row.getAcademicWeek(), row.getDayOfWeek());
+                days.computeIfAbsent(group, ignored -> new HashSet<>()).add(date);
+            }
+        }
+        if (days.isEmpty()) return;
+        var ids = created.stream().map(Schedule::getId).collect(Collectors.toSet());
+        var outcome = groupWindows.enforcePublicationLimit(days, session.getAcademicYear(), ids);
+        if (outcome.queued() > 0) {
+            session.getLastWarnings().add("Вернули в очередь занятий сверх дневного лимита: " + outcome.queued() + ".");
+        }
+        session.getLastWarnings().addAll(outcome.warnings());
     }
 
     // черновик лежал а расписание за это время поменяли значит сохранять его поверх нельзя
@@ -576,7 +603,10 @@ public class ScheduleGeneratorService {
 
             issues.addAll(unplacedIssues(solution, loadById, session));
             warnings.addAll(remainingHoursWarnings(solution, demands, loadById, config));
-            warnings.addAll(groupWindowWarnings(solution, loadById));
+            if (solution.metrics().getOrDefault("groupGaps", 0) > 0) {
+                warnings.add("У групп осталось окон: " + solution.metrics().get("groupGaps")
+                        + ". Решатель оставил их, чтобы сохранить размещённые занятия.");
+            }
 
             metrics.putAll(solution.metrics());
             metrics.put("unresolvedLoads", solution.unplaced().size());
@@ -863,29 +893,20 @@ public class ScheduleGeneratorService {
             if (needed <= available) {
                 continue;
             }
-            int suggested = Math.min(GenerationGrid.pairsPerDay(),
-                    (int) Math.ceil(needed / (double) GenerationGrid.days()));
-            issues.add(MissingResourceRequest.builder(MissingResourceRequest.Code.GRID_CAPACITY,
+            var issue = MissingResourceRequest.builder(MissingResourceRequest.Code.GRID_CAPACITY,
                             "Не хватает слотов: группа " + group.name())
                     .severity(MissingResourceRequest.Severity.BLOCKING)
                     .message(String.format(
-                            "Группе %s по плану нужно %d пар в неделю, а в сетке для неё доступно максимум %d "
-                                    + "(с учётом обеда и лимита %d пар в день).",
-                            group.name(), needed, available, group.maxPairsPerDay()))
-                    .context("groupId", group.id())
-                    .option(MissingResourceRequest.ResolutionOption.of(
-                            MissingResourceRequest.Actions.INCREASE_PAIRS_PER_DAY,
-                            "Разрешить до " + suggested + " пар в день",
-                            Map.of("pairsPerDay", suggested)))
-                    .option(MissingResourceRequest.ResolutionOption.withInput(
-                            MissingResourceRequest.Actions.INCREASE_PAIRS_PER_DAY,
-                            "Задать лимит пар в день вручную",
-                            MissingResourceRequest.InputSpec.number("Пар в день", "pairsPerDay",
-                                    1, GenerationGrid.pairsPerDay(), suggested)))
-                    .option(MissingResourceRequest.ResolutionOption.of(
-                            MissingResourceRequest.Actions.KEEP_AS_IS,
-                            "Оставить как есть — лишнее не ставить"))
-                    .build());
+                            "Группе %s по плану нужно %d пар в неделю, в текущей сетке доступно %d. Лимит группы — четыре пары в день.",
+                            group.name(), needed, available))
+                    .context("groupId", group.id());
+            if (group.maxPairsPerDay() < GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) {
+                issue.option(MissingResourceRequest.ResolutionOption.of(
+                        MissingResourceRequest.Actions.INCREASE_PAIRS_PER_DAY, "Разрешить четыре пары в день",
+                        Map.of("pairsPerDay", GenerationGrid.MAX_GROUP_PAIRS_PER_DAY)));
+            }
+            issues.add(issue.option(MissingResourceRequest.ResolutionOption.of(
+                    MissingResourceRequest.Actions.KEEP_AS_IS, "Оставить лишние пары в очереди")).build());
         }
     }
 
@@ -921,19 +942,15 @@ public class ScheduleGeneratorService {
                         MissingResourceRequest.Actions.RAISE_GROUP_WEEK_LIMIT,
                         "Поднять недельный лимит группы",
                         MissingResourceRequest.InputSpec.number("Пар в неделю", "pairsPerWeek",
-                                GROUP_MAX_WEEKLY_PAIRS, GenerationGrid.slotCount(),
-                                Math.min(GenerationGrid.slotCount(), GROUP_MAX_WEEKLY_PAIRS + unplaced.missingPairs()))));
+                                GROUP_MAX_WEEKLY_PAIRS, GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK,
+                                Math.min(GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK, GROUP_MAX_WEEKLY_PAIRS + unplaced.missingPairs()))));
                 case SUBJECT_LIMIT -> builder.option(MissingResourceRequest.ResolutionOption.withInput(
                         MissingResourceRequest.Actions.RELAX_SUBJECT_PER_DAY,
                         "Разрешить больше пар этой дисциплины в день",
                         MissingResourceRequest.InputSpec.number("Пар в день", "perDay", 1,
                                 GenerationGrid.pairsPerDay(), 3)));
-                case GROUP_DAY_LIMIT, GROUP_BUSY, LUNCH -> builder.option(
-                        MissingResourceRequest.ResolutionOption.withInput(
-                                MissingResourceRequest.Actions.INCREASE_PAIRS_PER_DAY,
-                                "Разрешить группе больше пар в день",
-                                MissingResourceRequest.InputSpec.number("Пар в день", "pairsPerDay", 1,
-                                        GenerationGrid.pairsPerDay(), GenerationGrid.pairsPerDay())));
+                case GROUP_DAY_LIMIT, GROUP_BUSY, LUNCH -> {
+                }
                 default -> builder.option(MissingResourceRequest.ResolutionOption.withInput(
                         MissingResourceRequest.Actions.USE_CUSTOM_HOURS,
                         "Уменьшить часы этой дисциплины",
@@ -1022,30 +1039,6 @@ public class ScheduleGeneratorService {
         return result;
     }
 
-    private List<String> groupWindowWarnings(SolverResult solution, Map<Long, TeacherLoad> loadById) {
-        Map<String, java.util.TreeSet<Integer>> byGroupDay = new java.util.TreeMap<>();
-        Map<String, String> label = new HashMap<>();
-        for (SolverResult.PlacedPair p : solution.placed()) {
-            TeacherLoad load = loadById.get(p.loadId());
-            String groupName = load != null && load.getGroup() != null ? load.getGroup().getName() : "#" + p.groupId();
-            String key = groupName + "|" + p.dayIndex();
-            byGroupDay.computeIfAbsent(key, k -> new java.util.TreeSet<>()).add(p.pairIndex());
-            label.put(key, groupName + ", " + GenerationGrid.dayName(p.dayIndex()).toLowerCase(Locale.ROOT));
-        }
-        List<String> result = new ArrayList<>();
-        byGroupDay.forEach((key, pairs) -> {
-            List<String> holes = new ArrayList<>();
-            for (int p = pairs.first() + 1; p < pairs.last(); p++) {
-                if (!pairs.contains(p)) holes.add((p + 1) + "-я");
-            }
-            if (!holes.isEmpty()) {
-                result.add("Внимание: окно у группы " + label.get(key) + " — пустая " + String.join(", ", holes)
-                        + " пара. Без окна расставить не получилось; можно поправить вручную.");
-            }
-        });
-        return result;
-    }
-
     void applyDecision(GenerationSessionStore.Session session, ResolutionDecision decision) {
         if (decision == null || decision.actionCode() == null) {
             return;
@@ -1094,13 +1087,13 @@ public class ScheduleGeneratorService {
             case MissingResourceRequest.Actions.INCREASE_PAIRS_PER_DAY -> {
                 int pairsPerDay = decision.intValue("pairsPerDay", 0);
                 if (pairsPerDay > 0) {
-                    session.setMaxPairsPerDayGroup(pairsPerDay);
+                    session.setMaxPairsPerDayGroup(Math.min(pairsPerDay, GenerationGrid.MAX_GROUP_PAIRS_PER_DAY));
                 }
             }
             case MissingResourceRequest.Actions.RAISE_GROUP_WEEK_LIMIT -> {
                 int pairsPerWeek = decision.intValue("pairsPerWeek", 0);
                 if (groupId != null && pairsPerWeek > 0) {
-                    session.getGroupWeekLimitOverrides().put(groupId, pairsPerWeek);
+                    session.getGroupWeekLimitOverrides().put(groupId, Math.min(pairsPerWeek, GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK));
                 }
             }
             case MissingResourceRequest.Actions.RELAX_SUBJECT_PER_DAY -> {
@@ -1152,10 +1145,9 @@ public class ScheduleGeneratorService {
         GenerationRequestDTO.GridSettings grid = session.getRequest() == null ? null : session.getRequest().grid();
         Integer maxPairsPerDayGroup = session.getMaxPairsPerDayGroup() != null
                 ? session.getMaxPairsPerDayGroup()
-                : (grid == null || grid.maxPairsPerDayGroup() == null
-                        ? Integer.valueOf(DEFAULT_GROUP_MAX_PAIRS_PER_DAY) : grid.maxPairsPerDayGroup());
+                : (grid == null ? null : grid.maxPairsPerDayGroup());
         return config.with(
-                maxPairsPerDayGroup == null ? DEFAULT_GROUP_MAX_PAIRS_PER_DAY : maxPairsPerDayGroup,
+                maxPairsPerDayGroup,
                 grid == null ? null : grid.maxSameSubjectInRow(),
                 session.getMaxSameSubjectPerDay() != null
                         ? session.getMaxSameSubjectPerDay()
@@ -1184,8 +1176,8 @@ public class ScheduleGeneratorService {
             }
             int groupDefault = group.getMaxWeeklyPairs() != null && group.getMaxWeeklyPairs() > 0
                     ? group.getMaxWeeklyPairs() : GROUP_MAX_WEEKLY_PAIRS;
-            int maxWeeklyPairs = session.getGroupWeekLimitOverrides()
-                    .getOrDefault(group.getId(), groupDefault);
+            int maxWeeklyPairs = Math.min(GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK,
+                    session.getGroupWeekLimitOverrides().getOrDefault(group.getId(), groupDefault));
             result.add(new SolverInput.GroupRef(group.getId(), group.getName(),
                     group.getStudentCount() == null ? 0 : group.getStudentCount(),
                     config.maxPairsPerDayGroup(), maxWeeklyPairs, blocked));

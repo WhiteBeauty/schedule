@@ -463,13 +463,19 @@ public class ApiController {
         MonthlyRecord record = monthlyRecordService.adjust(recordId, adjusted, note, "admin:" + adminDisplayName(user));
         if (adjusted != null && adjusted > 0 && record.getMonth() != null) {
             TeacherLoad load = record.getTeacherLoad();
-            hoursRecalculationService.afterHoursCredited(load.getAcademicYear(), record.getMonth() >= 9 ? 1 : 2, List.of(load.getId()));
+            hoursRecalculationService.afterHoursCredited(load.getAcademicYear(),
+                    AcademicYearUtil.semesterOfMonth(record.getMonth()), List.of(load.getId()));
         }
         return ResponseEntity.ok(record);
     }
 
-    @ExceptionHandler(HourAccountingService.PlanLimitException.class)
-    public ResponseEntity<Map<String, String>> hoursOutsidePlan(HourAccountingService.PlanLimitException error) {
+    @ExceptionHandler(ScheduleWriteLock.Busy.class)
+    public ResponseEntity<Map<String, String>> scheduleBusy(ScheduleWriteLock.Busy error) {
+        return ResponseEntity.status(409).body(Map.of("error", error.getMessage()));
+    }
+
+    @ExceptionHandler(HourAccountingService.CreditRejectedException.class)
+    public ResponseEntity<Map<String, String>> rejectedCredit(HourAccountingService.CreditRejectedException error) {
         return ResponseEntity.badRequest().body(Map.of("error", error.getMessage()));
     }
 
@@ -505,7 +511,7 @@ public class ApiController {
                 String monthStr = rec.getMonth() > 0 && rec.getMonth() < monthNames.length
                     ? monthNames[rec.getMonth()]
                     : String.valueOf(rec.getMonth());
-                int calendarYear = rec.getMonth() >= 9 ? rec.getYear() : rec.getYear() + 1;
+                int calendarYear = AcademicYearUtil.monthOf(rec.getYear(), rec.getMonth()).getYear();
                 String row = String.format("%s;%s;%s;%s;%d;%d;%d;%s;%s;%s\n",
                     load.getTeacher() != null ? load.getTeacher().getFullName() : "Не назначен",
                     load.getDiscipline().getName(),

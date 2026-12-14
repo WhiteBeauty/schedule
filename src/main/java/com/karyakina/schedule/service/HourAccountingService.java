@@ -81,6 +81,7 @@ public class HourAccountingService {
     }
 
     public int conductedInSemester(TeacherLoad load, int semester, LocalDate today, List<MonthlyRecord> records) {
+        if (today.isBefore(AcademicYearUtil.semesterStart(semester, load.getAcademicYear()))) return 0;
         int inSemester = 0;
         int allMonths = 0;
         for (MonthlyRecord r : records) {
@@ -90,7 +91,8 @@ public class HourAccountingService {
             int hours = r.getConductedHoursOrZero();
             allMonths += hours;
             int month = r.getMonth() == null ? 0 : r.getMonth();
-            if (semester == 1 ? month >= 9 && month <= 12 : month >= 1 && month <= 8) inSemester += hours;
+            if (AcademicYearUtil.semesterOfMonth(month) == semester
+                    && AcademicYearUtil.accountingMonthStarted(load.getAcademicYear(), month, today)) inSemester += hours;
         }
         // старые ручные правки без месяца считаем в текущий семестр
         int manualExtra = Math.max(0, nz(load.getReadHours()) - allMonths);
@@ -120,10 +122,7 @@ public class HourAccountingService {
     }
 
     CreditBalance creditBalance(TeacherLoad load, int semester, LocalDate today, List<MonthlyRecord> records) {
-        long ledger = records.stream()
-                .filter(record -> record.getYear() == null || record.getYear().equals(load.getAcademicYear()))
-                .mapToLong(MonthlyRecord::getConductedHoursOrZero).sum();
-        long used = Math.max(nz(load.getReadHours()), ledger);
+        long used = reportedYearHours(load, records, today);
         int coveredInSemester = 0;
         for (var coverage : lessonInstanceRepository.findHoursCoveredOutsideLoad(load.getId(), load.getAcademicYear())) {
             int hours = nz(coverage.getHours());
@@ -132,6 +131,22 @@ public class HourAccountingService {
         }
         int remaining = (int) Math.max(0, nz(load.getPlannedHours()) - used);
         return new CreditBalance(conductedInSemester(load, semester, today, records), coveredInSemester, remaining);
+    }
+
+    private static long reportedYearHours(TeacherLoad load, List<MonthlyRecord> records, LocalDate today) {
+        int year = load.getAcademicYear();
+        if (today.isBefore(AcademicYearUtil.semesterStart(1, year))) return 0;
+        long ledger = 0;
+        long reported = 0;
+        for (MonthlyRecord record : records) {
+            if (record.getYear() != null && !record.getYear().equals(year)) continue;
+            int hours = record.getConductedHoursOrZero();
+            ledger += hours;
+            if (record.getMonth() != null && AcademicYearUtil.accountingMonthStarted(year, record.getMonth(), today)) {
+                reported += hours;
+            }
+        }
+        return reported + Math.max(0, nz(load.getReadHours()) - ledger);
     }
 
     int remainingForCredit(TeacherLoad load, int semester) {
@@ -144,12 +159,18 @@ public class HourAccountingService {
     void requireAdditionalCredit(TeacherLoad load, int semester, int hours) {
         if (hours <= 0) return;
         int available = remainingForCredit(load, semester);
-        if (hours > available) throw new PlanLimitException(available);
+        if (hours > available) throw new CreditRejectedException("По учебному плану можно зачесть ещё " + available + " ч.");
     }
 
-    public static final class PlanLimitException extends IllegalArgumentException {
-        PlanLimitException(int available) {
-            super("По учебному плану можно зачесть ещё " + available + " ч.");
+    void requireStartedMonth(TeacherLoad load, int month, int delta) {
+        if (delta > 0 && !AcademicYearUtil.accountingMonthStarted(load.getAcademicYear(), month, LocalDate.now(clock))) {
+            throw new CreditRejectedException("Часы можно зачесть после начала учебного периода.");
+        }
+    }
+
+    public static final class CreditRejectedException extends IllegalArgumentException {
+        CreditRejectedException(String message) {
+            super(message);
         }
     }
 
@@ -194,7 +215,7 @@ public class HourAccountingService {
             }
         }
         Map<Long, Integer> monthLedger = new HashMap<>();
-        if (accountingMonth != null) {
+        if (accountingMonth != null && AcademicYearUtil.accountingMonthStarted(year, accountingMonth, now.toLocalDate())) {
             for (MonthlyRecord rec : monthlyRecordRepository.findByTeacherLoadIdInAndYearAndMonth(loadIds, year, accountingMonth)) {
                 if (rec.getConductedHours() == null) continue;
                 monthLedger.merge(rec.getTeacherLoad().getId(), rec.getConductedHours(), Integer::sum);
@@ -264,8 +285,8 @@ public class HourAccountingService {
         List<TeacherLoad> loads = teacherId == null ? loadRepository.findByAcademicYear(year) : loadRepository.findByTeacherIdAndAcademicYear(teacherId, year);
         if (loads.isEmpty()) return Map.of();
         Set<Long> loadIds = loads.stream().map(TeacherLoad::getId).collect(Collectors.toSet());
-        Map<Long, List<MonthlyRecord>> months = semester == null ? Map.of() :
-                monthlyRecordRepository.findByTeacherLoadIdIn(loadIds).stream().collect(Collectors.groupingBy(m -> m.getTeacherLoad().getId()));
+        Map<Long, List<MonthlyRecord>> months = monthlyRecordRepository.findByTeacherLoadIdIn(loadIds).stream()
+                .collect(Collectors.groupingBy(m -> m.getTeacherLoad().getId()));
         var events = eventRepository.findByAcademicYear(year);
         var blocks = events.stream().filter(e -> e.getGroup() != null).collect(Collectors.groupingBy(e -> e.getGroup().getId()));
         Map<Long, LocalDate> first = new HashMap<>();
@@ -310,7 +331,9 @@ public class HourAccountingService {
         Map<Long, LoadProgress> result = new LinkedHashMap<>();
         for (TeacherLoad load : loads) {
             int plan = semester == null ? nz(load.getPlannedHours()) : semester == 1 ? nz(load.getFirstSemesterHours()) : nz(load.getSecondSemesterHours());
-            int read = semester == null ? nz(load.getReadHours()) : conductedInSemester(load, semester, now.toLocalDate(), months.getOrDefault(load.getId(), List.of()));
+            var records = months.getOrDefault(load.getId(), List.of());
+            int read = semester == null ? (int) reportedYearHours(load, records, now.toLocalDate())
+                    : conductedInSemester(load, semester, now.toLocalDate(), records);
             int due = expected.getOrDefault(load.getId(), 0);
             LocalDate begins = first.get(load.getId());
             String subject = load.getDiscipline().getName();

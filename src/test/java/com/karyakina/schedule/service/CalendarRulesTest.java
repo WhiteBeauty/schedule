@@ -1,6 +1,7 @@
 package com.karyakina.schedule.service;
 
 import com.karyakina.schedule.domain.Schedule;
+import com.karyakina.schedule.service.generator.GenerationGrid;
 import com.karyakina.schedule.util.AcademicYearUtil;
 import com.karyakina.schedule.util.ScheduleOccurrence;
 import org.junit.jupiter.api.Test;
@@ -8,8 +9,6 @@ import org.junit.jupiter.api.Test;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.util.List;
-import java.util.TreeSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,11 +58,9 @@ class CalendarRulesTest {
 
     @Test
     void windowRule() {
-        TreeSet<Integer> day = new TreeSet<>(List.of(1, 2));
-        assertFalse(CalendarSlotFinder.Calendar.createsWindow(day, 0), "вплотную перед первой парой");
-        assertFalse(CalendarSlotFinder.Calendar.createsWindow(day, 3), "вплотную после последней");
-        assertTrue(CalendarSlotFinder.Calendar.createsWindow(day, 4));
-        assertFalse(CalendarSlotFinder.Calendar.createsWindow(new TreeSet<>(List.of(0, 2)), 1), "закрывает окно");
-        assertFalse(CalendarSlotFinder.Calendar.createsWindow(new TreeSet<>(), 3), "пустой день");
+        assertEquals(0, GenerationGrid.windows(0b00111, 0));
+        assertEquals(0b00100, GenerationGrid.windows(0b11011, 0));
+        assertEquals(0, GenerationGrid.windows(0b11011, 0b00100));
+        assertEquals(0, GenerationGrid.windows(0b10000, 0));
     }
 }

@@ -24,10 +24,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 @Service
@@ -35,7 +38,6 @@ import java.util.TreeSet;
 public class CalendarSlotFinder {
 
     public static final int DEFAULT_GROUP_WEEK_CAP = 18;
-    public static final int DEFAULT_GROUP_DAY_CAP = 5;
 
     private final ScheduleRepository scheduleRepository;
     private final LessonInstanceRepository instanceRepository;
@@ -65,20 +67,14 @@ public class CalendarSlotFinder {
 
     public static int weekCap(StudyGroup group) {
         return group != null && group.getMaxWeeklyPairs() != null && group.getMaxWeeklyPairs() > 0
-                ? group.getMaxWeeklyPairs() : DEFAULT_GROUP_WEEK_CAP;
+                ? Math.min(group.getMaxWeeklyPairs(), GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK) : DEFAULT_GROUP_WEEK_CAP;
     }
 
     public record Request(TeacherLoad load, Long teacherId, LocalDate from, LocalDate to, int semester,
-                          String preferredRoom, int preferredPair, boolean allowWindows, boolean onlyFillGaps,
-                          boolean fromEnd, int maxLoadPerDay) {
+                          String preferredRoom, int preferredPair, int maxLoadPerDay) {
         public Request(TeacherLoad load, Long teacherId, LocalDate from, LocalDate to, int semester,
-                       String preferredRoom, int preferredPair, boolean allowWindows) {
-            this(load, teacherId, from, to, semester, preferredRoom, preferredPair, allowWindows, false, false, 0);
-        }
-
-        public Request(TeacherLoad load, Long teacherId, LocalDate from, LocalDate to, int semester,
-                       String preferredRoom, int preferredPair, boolean allowWindows, boolean onlyFillGaps) {
-            this(load, teacherId, from, to, semester, preferredRoom, preferredPair, allowWindows, onlyFillGaps, false, 0);
+                       String preferredRoom, int preferredPair) {
+            this(load, teacherId, from, to, semester, preferredRoom, preferredPair, 0);
         }
     }
 
@@ -209,16 +205,25 @@ public class CalendarSlotFinder {
         }
 
         private static List<Integer> pairIndexes(Schedule s) {
-            int exact = GenerationGrid.pairIndex(s.getStartTime());
-            if (exact >= 0 && GenerationGrid.end(exact).equals(s.getEndTime())) return List.of(exact);
+            int mask = GenerationGrid.slotsBetween(s.getStartTime(), s.getEndTime());
             List<Integer> result = new ArrayList<>();
-            if (s.getStartTime() == null || s.getEndTime() == null) return result;
-            for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {
-                if (s.getStartTime().isBefore(GenerationGrid.end(p)) && GenerationGrid.start(p).isBefore(s.getEndTime())) {
-                    result.add(p);
-                }
+            for (int pair = 0; pair < GenerationGrid.pairsPerDay(); pair++) {
+                if ((mask & (1 << pair)) != 0) result.add(pair);
             }
-            return result;
+            return result.isEmpty() ? List.of(-1) : result;
+        }
+
+        Map<Long, Set<LocalDate>> groupDates(LocalDate start, LocalDate end) {
+            Map<Long, Set<LocalDate>> dates = new java.util.TreeMap<>();
+            byDate.forEach((date, occurrences) -> {
+                if (date.isBefore(start) || date.isAfter(end)) return;
+                for (Occ occurrence : occurrences) {
+                    if (occurrence.groupId != null) {
+                        dates.computeIfAbsent(occurrence.groupId, ignored -> new TreeSet<>()).add(date);
+                    }
+                }
+            });
+            return dates;
         }
 
         public int academicYear() {
@@ -252,9 +257,16 @@ public class CalendarSlotFinder {
             LocalDate monday = date.with(DayOfWeek.MONDAY);
             int count = 0;
             for (int i = 0; i < 7; i++) {
-                for (Occ o : byDate.getOrDefault(monday.plusDays(i), List.of())) {
-                    if (groupId.equals(o.groupId)) count++;
-                }
+                count += groupDayCount(groupId, monday.plusDays(i));
+            }
+            return count;
+        }
+
+        public int groupDayCount(Long groupId, LocalDate date) {
+            Set<Long> scheduled = new HashSet<>();
+            int count = 0;
+            for (Occ occurrence : byDate.getOrDefault(date, List.of())) {
+                if (groupId.equals(occurrence.groupId) && (occurrence.scheduleId == null || scheduled.add(occurrence.scheduleId))) count++;
             }
             return count;
         }
@@ -262,7 +274,7 @@ public class CalendarSlotFinder {
         public TreeSet<Integer> groupPairs(Long groupId, LocalDate date) {
             TreeSet<Integer> result = new TreeSet<>();
             for (Occ o : byDate.getOrDefault(date, List.of())) {
-                if (groupId.equals(o.groupId)) result.add(o.pairIdx);
+                if (groupId.equals(o.groupId) && o.pairIdx >= 0) result.add(o.pairIdx);
             }
             return result;
         }
@@ -314,12 +326,15 @@ public class CalendarSlotFinder {
                     .filter(o -> teacherId.equals(o.teacherId)).map(o -> o.pairIdx).distinct().count();
         }
 
-        public static boolean createsWindow(TreeSet<Integer> groupPairs, int pairIdx) {
-            if (groupPairs.isEmpty()) return false;
-            int min = groupPairs.first();
-            int max = groupPairs.last();
-            if (pairIdx > min && pairIdx < max) return false;
-            return pairIdx < min - 1 || pairIdx > max + 1;
+        public int lunchSlots(StudyGroup group) {
+            LocalTime[] lunch = lunchFor(group);
+            return lunch == null ? 0 : GenerationGrid.slotsBetween(lunch[0], lunch[1]);
+        }
+
+        public static int pairMask(Collection<Integer> pairs) {
+            int slots = 0;
+            for (int pair : pairs) slots |= 1 << pair;
+            return slots;
         }
 
         private LocalTime[] lunchFor(StudyGroup group) {
@@ -330,12 +345,8 @@ public class CalendarSlotFinder {
         }
 
         public Outcome find(Request req) {
-            Outcome strict = search(req, false);
-            if (strict.found() || !req.allowWindows()) {
-                return strict;
-            }
-            Outcome relaxed = search(req, true);
-            return relaxed.found() ? relaxed : strict;
+            Outcome compact = search(req, false);
+            return compact.found() ? compact : search(req, true);
         }
 
         private Outcome search(Request req, boolean allowWindows) {
@@ -352,14 +363,13 @@ public class CalendarSlotFinder {
             int students = group.getStudentCount() == null ? 0 : group.getStudentCount();
             String discipline = load.getDiscipline() != null ? load.getDiscipline().getName() : null;
             int weekCap = weekCap(group);
-            LocalTime[] lunch = lunchFor(group);
+            int lunch = lunchSlots(group);
 
             LocalDate start = req.from().isBefore(from) ? from : req.from();
             LocalDate end = req.to().isAfter(to) ? to : req.to();
-            List<LocalDate> dates = new ArrayList<>();
-            for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) dates.add(d);
-            if (req.fromEnd()) java.util.Collections.reverse(dates);
-            for (LocalDate d : dates) {
+            Slot fallback = null;
+            int fewestWindows = Integer.MAX_VALUE;
+            for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
                 if (!byDate.containsKey(d)) continue;
                 if (AcademicYearUtil.semesterOfDate(d) != req.semester()) continue;
                 if (d.isBefore(now.toLocalDate())) continue;
@@ -374,44 +384,53 @@ public class CalendarSlotFinder {
                 }
                 if (groupWeekCount(groupId, d) >= weekCap) { diag.weekCap++; continue; }
                 TreeSet<Integer> pairs = groupPairs(groupId, d);
-                if (pairs.size() >= DEFAULT_GROUP_DAY_CAP) { diag.dayCap++; continue; }
+                if (groupDayCount(groupId, d) >= GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) { diag.dayCap++; continue; }
+                int busy = pairMask(pairs);
+                int windows = GenerationGrid.windows(busy, lunch);
                 if (req.maxLoadPerDay() > 0 && loadDayCount(load.getId(), d) >= req.maxLoadPerDay()) {
                     diag.dayCap++;
                     continue;
                 }
 
                 Slot best = null;
+                int bestWindows = Integer.MAX_VALUE;
                 double bestScore = Double.MAX_VALUE;
                 for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {
                     if (d.equals(now.toLocalDate()) && !GenerationGrid.start(p).isAfter(now.toLocalTime())) continue;
                     if (pairs.contains(p)) { diag.groupBusy++; continue; }
                     if (isTeacherBusy(teacherId, d, p)) { diag.teacherBusy++; continue; }
                     if (availability.pairForbidden(p)) { diag.teacherUnavailable++; continue; }
-                    if (lunch != null && GenerationGrid.overlapsLunch(p, lunch[0], lunch[1])) { diag.lunch++; continue; }
-                    if (req.onlyFillGaps() && (pairs.isEmpty() || p < pairs.first() || p > pairs.last())) continue;
-                    boolean window = createsWindow(pairs, p);
-                    if (window && !allowWindows) { diag.wouldCreateWindow++; continue; }
+                    if ((lunch & (1 << p)) != 0) { diag.lunch++; continue; }
+                    int newWindows = Integer.bitCount(GenerationGrid.windows(busy | (1 << p), lunch) & ~windows);
+                    if (newWindows > 0 && !allowWindows) {
+                        diag.wouldCreateWindow++;
+                        continue;
+                    }
                     String room = pickRoom(req.preferredRoom(), d, p, students, discipline);
                     if (room == null) { diag.noRoom++; continue; }
 
                     double score;
                     if (pairs.isEmpty()) score = 2;
                     else if (p > pairs.first() && p < pairs.last()) score = 0;
-                    else if (!window) score = 1;
-                    else score = 5 + Math.min(Math.abs(p - pairs.first()), Math.abs(p - pairs.last()));
+                    else score = 1;
                     if (req.preferredPair() >= 0 && p != req.preferredPair()) score += 0.5;
                     if (availability.pairUndesired(p)) score += 3;
                     score += p * 0.01;
-                    if (score < bestScore) {
+                    if (newWindows < bestWindows || (newWindows == bestWindows && score < bestScore)) {
+                        bestWindows = newWindows;
                         bestScore = score;
-                        best = new Slot(d, p, room, AcademicYearUtil.academicWeek(d, academicYear), window);
+                        best = new Slot(d, p, room, AcademicYearUtil.academicWeek(d, academicYear), newWindows > 0);
                     }
                 }
                 if (best != null) {
-                    return new Outcome(best, diag);
+                    if (bestWindows <= 1) return new Outcome(best, diag);
+                    if (bestWindows < fewestWindows) {
+                        fewestWindows = bestWindows;
+                        fallback = best;
+                    }
                 }
             }
-            return new Outcome(null, diag);
+            return new Outcome(fallback, diag);
         }
 
         private String pickRoom(String preferred, LocalDate d, int p, int students, String discipline) {

@@ -53,7 +53,8 @@ public class OccurrenceEditService {
     }
     public record Change(Slot before, Slot after) {}
     public record Gap(String person, int before, int after) {}
-    public record Preview(List<Change> changes, List<Gap> gaps, String version) {}
+    public record GroupGap(String group, LocalDate date, int before, int after) {}
+    public record Preview(List<Change> changes, List<Gap> gaps, List<GroupGap> groupGaps, String version) {}
 
     public Preview preview(Move move) {
         if (move == null || move.from() == null || move.to() == null || move.scheduleId() == null
@@ -87,14 +88,45 @@ public class OccurrenceEditService {
             validate(change, after, year);
             after.add(change.after());
         }
+        List<GroupGap> groupGaps = groupDayImpact(source, target, before, after);
         List<Gap> gaps = new ArrayList<>();
         Set<Long> teachers = new HashSet<>();
         for (Change change : changes) {
             Slot s = change.before();
             if (teachers.add(s.teacherId())) gaps.add(new Gap(s.teacher(), gaps(before, s.teacherId()), gaps(after, s.teacherId())));
         }
-        String version = UUID.nameUUIDFromBytes((changes.toString() + gaps).getBytes(StandardCharsets.UTF_8)).toString();
-        return new Preview(List.copyOf(changes), List.copyOf(gaps), version);
+        String version = UUID.nameUUIDFromBytes((changes.toString() + gaps + groupGaps).getBytes(StandardCharsets.UTF_8)).toString();
+        return new Preview(List.copyOf(changes), List.copyOf(gaps), groupGaps, version);
+    }
+
+    private List<GroupGap> groupDayImpact(Slot source, Slot target, List<Slot> before, List<Slot> after) {
+        var group = schedules.findById(source.id()).orElseThrow().getTeacherLoad().getGroup();
+        LocalTime[] lunch = group.getLunchStart() != null && group.getLunchEnd() != null
+                ? new LocalTime[]{group.getLunchStart(), group.getLunchEnd()} : settings.getGlobalLunchWindow();
+        int lunchSlots = lunch == null ? 0 : GenerationGrid.slotsBetween(lunch[0], lunch[1]);
+        List<GroupGap> impact = new ArrayList<>();
+        for (LocalDate day : List.of(source.date(), target.date()).stream().distinct().toList()) {
+            var oldDay = before.stream().filter(slot -> group.getId().equals(slot.groupId()) && day.equals(slot.date())).toList();
+            var newDay = after.stream().filter(slot -> group.getId().equals(slot.groupId()) && day.equals(slot.date())).toList();
+            int oldSlots = groupSlots(oldDay);
+            int newSlots = groupSlots(newDay);
+            if (newDay.size() > GenerationGrid.MAX_GROUP_PAIRS_PER_DAY
+                    && (newDay.size() > oldDay.size() || newSlots != oldSlots)) {
+                throw new IllegalArgumentException("У группы может быть не больше четырёх пар в день");
+            }
+            int oldWindows = GenerationGrid.windows(oldSlots, lunchSlots);
+            int newWindows = GenerationGrid.windows(newSlots, lunchSlots);
+            if ((newWindows & ~oldWindows) != 0) {
+                impact.add(new GroupGap(group.getName(), day, Integer.bitCount(oldWindows), Integer.bitCount(newWindows)));
+            }
+        }
+        return List.copyOf(impact);
+    }
+
+    private static int groupSlots(List<Slot> slots) {
+        int mask = 0;
+        for (Slot slot : slots) mask |= GenerationGrid.slotsBetween(slot.start(), slot.end());
+        return mask;
     }
 
     private List<Slot> week(LocalDate monday, int year) {

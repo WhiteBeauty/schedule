@@ -92,6 +92,17 @@ public class AcademicYearUtil {
         return semester == 2 ? LocalDate.of(academicYear + 1, 1, 14) : LocalDate.of(academicYear, 9, 1);
     }
 
+    public static int semesterOfMonth(int month) {
+        if (month >= 9 && month <= 12) return 1;
+        return month >= 1 && month <= 6 ? 2 : 0;
+    }
+
+    public static boolean accountingMonthStarted(int academicYear, int month, LocalDate today) {
+        int semester = semesterOfMonth(month);
+        return semester != 0 && !today.isBefore(semesterStart(semester, academicYear))
+                && !monthOf(academicYear, month).isAfter(YearMonth.from(today));
+    }
+
     public static LocalDate semesterEnd(int semester, int academicYear) {
         return semester == 2 ? LocalDate.of(academicYear + 1, 6, 30) : LocalDate.of(academicYear, 12, 30);
     }

@@ -6,7 +6,10 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -80,6 +83,7 @@ public class AfterSaveService {
     private final ScheduleService scheduleService;
     private final HoursRecalculationService hoursRecalculationService;
     private final SettingsService settingsService;
+    private final Clock clock;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "after-save");
@@ -120,20 +124,29 @@ public class AfterSaveService {
         job.startedAt = Instant.now();
         job.status = Status.RUNNING;
         try {
-            step(job, "Снимаем пары с дней экзаменов и практик", () -> specialEventService.reapplyEvents(job.academicYear));
-            step(job, "Засчитываем прошедшие пары", () -> scheduleService.autoDeductHours(job.academicYear));
-            if (settingsService.isPaceRecalculationEnabled()) {
-                for (int semester : job.semesters) {
-                    step(job, "Пересчитываем часы " + semester + " семестра", () -> {
-                        var result = hoursRecalculationService.recalculate(job.academicYear, semester,
-                                job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
-                        synchronized (job) {
-                            job.notes.add(semester + " семестр: добавлено пар " + result.added().size() + ", снято "
-                                    + result.cancelled().size() + (result.uncoveredLoadIds().isEmpty() ? ""
-                                    : ", нагрузок в очереди " + result.uncoveredLoadIds().size()));
-                        }
-                    });
+            LocalDate today = LocalDate.now(clock);
+            for (int semester : job.semesters) {
+                step(job, "Учитываем экзамены и практики " + semester + " семестра",
+                        () -> specialEventService.reapplyEvents(job.academicYear, semester, today));
+                LocalDate start = AcademicYearUtil.semesterStart(semester, job.academicYear);
+                if (today.isBefore(start)) {
+                    synchronized (job) {
+                        job.notes.add("Начало " + semester + " семестра " + start.format(DateTimeFormatter.ofPattern("dd.MM.yyyy")));
+                    }
+                } else {
+                    step(job, "Засчитываем прошедшие пары " + semester + " семестра",
+                            () -> scheduleService.autoDeductHours(job.academicYear, semester));
                 }
+                if (!settingsService.isPaceRecalculationEnabled()) continue;
+                step(job, "Распределяем пары по плану " + semester + " семестра", () -> {
+                    var result = hoursRecalculationService.recalculate(job.academicYear, semester,
+                            job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
+                    synchronized (job) {
+                        job.notes.add(semester + " семестр: добавлено пар " + result.added().size() + ", снято "
+                                + result.cancelled().size() + (result.uncoveredLoadIds().isEmpty() ? ""
+                                : ", нагрузок в очереди " + result.uncoveredLoadIds().size()));
+                    }
+                });
             }
         } catch (RuntimeException error) {
             recordFailure(job, "Досчёт расписания", error);

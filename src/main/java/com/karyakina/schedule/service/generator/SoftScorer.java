@@ -10,12 +10,14 @@ public final class SoftScorer {
 
     private final SolverConfig config;
     private final SolverConfig.Weights weights;
+    private final boolean balanceDaysFromStart;
     private final int pairsPerDay = GenerationGrid.pairsPerDay();
     private final int days = GenerationGrid.days();
 
-    public SoftScorer(SolverConfig config) {
+    public SoftScorer(SolverConfig config, boolean balanceDaysFromStart) {
         this.config = config;
         this.weights = config.weights();
+        this.balanceDaysFromStart = balanceDaysFromStart;
     }
 
     public double placementPenalty(OccupancyIndex index,
@@ -24,8 +26,7 @@ public final class SoftScorer {
                                    SolverInput.TeacherRef teacher,
                                    GenerationGrid.Room room,
                                    int dayIdx,
-                                   int pairIdx,
-                                   double targetPairsPerDay) {
+                                   int pairIdx) {
         int flat = GenerationGrid.flat(dayIdx, pairIdx);
         double penalty = 0;
 
@@ -69,9 +70,8 @@ public final class SoftScorer {
             }
         }
 
-        int after = index.groupDayCount(group.id(), dayIdx) + 1;
-        penalty += weights.dayImbalance()
-                * (sq(after - targetPairsPerDay) - sq(after - 1 - targetPairsPerDay));
+        int count = index.groupDayCount(group.id(), dayIdx);
+        penalty += weights.dayImbalance() * (balanceDaysFromStart ? GroupLoadBalance.dayChange(count, 1) : 2 * count + 1);
 
         penalty += weights.patternRepeat() * patternRepeats(disciplines, dayIdx, pairIdx, demand.disciplineId());
         penalty += weights.lateSlot() * pairIdx;
@@ -228,13 +228,8 @@ public final class SoftScorer {
                 groupLateStarts += lateStart(entry.getValue(), d);
             }
             int[] perDay = groupPerDay.getOrDefault(entry.getKey(), new int[days]);
-            int total = 0;
             for (int count : perDay) {
-                total += count;
-            }
-            double target = total / (double) days;
-            for (int count : perDay) {
-                imbalance += sq(count - target);
+                imbalance += GroupLoadBalance.dayCost(count);
             }
             long[] line = groupDisciplines.getOrDefault(entry.getKey(), new long[slots]);
             adjacentSameSubject += countAdjacentSame(line);
@@ -298,10 +293,6 @@ public final class SoftScorer {
             }
         }
         return duplicates;
-    }
-
-    private static double sq(double value) {
-        return value * value;
     }
 
     public record Metrics(double penalty, Map<String, Integer> values) {

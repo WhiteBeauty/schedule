@@ -85,6 +85,9 @@ public record SolverResult(
         if (mine != theirs) return mine < theirs;
         int windows = metrics.getOrDefault("groupGaps", 0);
         int otherWindows = other.metrics.getOrDefault("groupGaps", 0);
-        return windows != otherWindows ? windows < otherWindows : penalty < other.penalty();
+        if (windows != otherWindows) return windows < otherWindows;
+        int singleDays = metrics.getOrDefault("singlePairDays", 0);
+        int otherSingleDays = other.metrics.getOrDefault("singlePairDays", 0);
+        return singleDays != otherSingleDays ? singleDays < otherSingleDays : penalty < other.penalty();
     }
 }

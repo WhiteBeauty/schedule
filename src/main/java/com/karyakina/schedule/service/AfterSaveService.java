@@ -143,8 +143,10 @@ public class AfterSaveService {
                             job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
                     synchronized (job) {
                         job.notes.add(semester + " семестр: добавлено пар " + result.added().size() + ", снято "
-                                + result.cancelled().size() + (result.uncoveredLoadIds().isEmpty() ? ""
+                                + result.cancelled().size() + (result.moved() > 0 ? ", перенесено для выравнивания " + result.moved() : "")
+                                + (result.uncoveredLoadIds().isEmpty() ? ""
                                 : ", нагрузок в очереди " + result.uncoveredLoadIds().size()));
+                        result.unresolved().stream().filter(warning -> warning.contains("дней с одной парой")).forEach(job.notes::add);
                     }
                 });
             }

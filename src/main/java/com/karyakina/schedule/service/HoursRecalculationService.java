@@ -42,7 +42,7 @@ import java.util.TreeSet;
 @Slf4j
 public class HoursRecalculationService {
 
-    private static final String ADDED_REASON = "Доп. пара: пересчёт часов";
+    static final String ADDED_REASON = "Доп. пара: пересчёт часов";
     static final String UNRESOLVED_PREFIX = "Пересчёт часов: ";
     private static final int MAX_SAME_LOAD_PER_DAY = 2;
 
@@ -71,7 +71,7 @@ public class HoursRecalculationService {
     }
 
     public record Result(int academicYear, int semester, boolean dryRun, int loadsChecked,
-                         List<LoadBalance> imbalances, List<Change> added, List<Change> cancelled,
+                         List<LoadBalance> imbalances, List<Change> added, List<Change> cancelled, int moved,
                          List<String> unresolved, Set<Long> uncoveredLoadIds) {
     }
 
@@ -128,38 +128,46 @@ public class HoursRecalculationService {
     @ScheduleWriteLock.Guarded
     @Transactional
     public Result recalculate(int academicYear, int semester, Collection<Long> onlyLoadIds, boolean dryRun) {
-        List<String> dayWarnings = List.of();
-        if (!dryRun && (onlyLoadIds == null || onlyLoadIds.isEmpty())) {
-            dayWarnings = groupWindowService.normalizeSemester(academicYear, semester).warnings();
+        boolean allLoads = onlyLoadIds == null || onlyLoadIds.isEmpty();
+        List<String> dayWarnings = new ArrayList<>();
+        if (!dryRun && allLoads) {
+            dayWarnings.addAll(groupWindowService.normalizeSemester(academicYear, semester).warnings());
         }
         Result first = recalculateOnce(academicYear, semester, onlyLoadIds, dryRun);
-        if (dryRun || (first.added().isEmpty() && first.cancelled().isEmpty())) {
-            return new Result(academicYear, semester, dryRun, first.loadsChecked(), first.imbalances(),
-                    first.added(), first.cancelled(), combinedWarnings(dayWarnings, first.unresolved()), first.uncoveredLoadIds());
+        if (dryRun) {
+            if (!allLoads || !first.added().isEmpty() || !first.cancelled().isEmpty()) return first;
+            var balance = groupWindowService.balanceSemester(academicYear, semester, Set.of(), true);
+            return new Result(academicYear, semester, true, first.loadsChecked(), first.imbalances(),
+                    first.added(), first.cancelled(), balance.moved(), combinedWarnings(first.unresolved(), balance.warnings()),
+                    first.uncoveredLoadIds());
         }
+
         List<Change> added = new ArrayList<>(first.added());
         List<Change> cancelled = new ArrayList<>(first.cancelled());
-        List<String> windowWarnings = new ArrayList<>(dayWarnings);
-        first.unresolved().stream().filter(warning -> warning.startsWith("Окно у группы")).forEach(windowWarnings::add);
         Result last = first;
-        for (int round = 0; round < 4; round++) {
-            Result next = recalculateOnce(academicYear, semester, onlyLoadIds, false);
-            added.addAll(next.added());
-            cancelled.addAll(next.cancelled());
-            next.unresolved().stream().filter(warning -> warning.startsWith("Окно у группы")).forEach(windowWarnings::add);
-            last = next;
-            if (next.added().isEmpty() && next.cancelled().isEmpty()) break;
+        for (int round = 0; round < 4 && (!last.added().isEmpty() || !last.cancelled().isEmpty()); round++) {
+            last.unresolved().stream().filter(warning -> warning.startsWith("Окно у группы")).forEach(dayWarnings::add);
+            last = recalculateOnce(academicYear, semester, onlyLoadIds, false);
+            added.addAll(last.added());
+            cancelled.addAll(last.cancelled());
         }
+
         Set<Long> touched = new HashSet<>();
-        added.forEach(c -> touched.add(c.loadId()));
-        cancelled.forEach(c -> touched.add(c.loadId()));
+        added.forEach(change -> touched.add(change.loadId()));
+        cancelled.forEach(change -> touched.add(change.loadId()));
+        var activeGroups = allLoads ? Set.<Long>of() : loadRepository.findAllById(touched).stream()
+                .filter(load -> load.getGroup() != null).map(load -> load.getGroup().getId()).collect(Collectors.toSet());
+        var balance = allLoads || !activeGroups.isEmpty()
+                ? groupWindowService.balanceSemester(academicYear, semester, activeGroups, false)
+                : new GroupWindowService.BalanceOutcome(0, List.of());
+        dayWarnings.addAll(balance.warnings());
         touched.forEach(monthlyRecordService::recalculateHoursForLoad);
-        log.info("Пересчёт по часам (год {}, семестр {}, нагрузок {}): добавлено пар {}, снято {}, требует внимания {}",
-                academicYear, semester, onlyLoadIds == null || onlyLoadIds.isEmpty() ? "все" : onlyLoadIds.size(),
-                added.size(), cancelled.size(), last.unresolved().size());
-        last.unresolved().forEach(u -> log.info("Пересчёт по часам: {}", u));
+        log.info("Пересчёт по часам (год {}, семестр {}, нагрузок {}): добавлено пар {}, снято {}, перенесено {}, требует внимания {}",
+                academicYear, semester, allLoads ? "все" : onlyLoadIds.size(), added.size(), cancelled.size(),
+                balance.moved(), last.unresolved().size());
+        last.unresolved().forEach(warning -> log.info("Пересчёт по часам: {}", warning));
         return new Result(academicYear, semester, false, first.loadsChecked(), first.imbalances(), added, cancelled,
-                combinedWarnings(windowWarnings, last.unresolved()), last.uncoveredLoadIds());
+                balance.moved(), combinedWarnings(dayWarnings, last.unresolved()), last.uncoveredLoadIds());
     }
 
     private static List<String> combinedWarnings(List<String> first, List<String> second) {
@@ -178,7 +186,7 @@ public class HoursRecalculationService {
         List<String> unresolved = new ArrayList<>();
         if (today.isAfter(semEnd)) {
             unresolved.add("Семестр " + semester + " уже закончился, пересчитывать нечего.");
-            return new Result(academicYear, semester, dryRun, 0, imbalances, added, cancelled, unresolved, new HashSet<>());
+            return new Result(academicYear, semester, dryRun, 0, imbalances, added, cancelled, 0, unresolved, new HashSet<>());
         }
 
         Map<Long, List<Schedule>> byLoad = new HashMap<>();
@@ -326,7 +334,7 @@ public class HoursRecalculationService {
         if (!dryRun && !balanced.isEmpty()) {
             dropUnresolved(queue, u -> balanced.contains(u.getTeacherLoadId()));
         }
-        return new Result(academicYear, semester, dryRun, checked, imbalances, added, cancelled, unresolved, uncovered);
+        return new Result(academicYear, semester, dryRun, checked, imbalances, added, cancelled, 0, unresolved, uncovered);
     }
 
     private static boolean blockedByEvent(List<SpecialEvent> events, TeacherLoad load, LocalDate date) {
@@ -399,9 +407,14 @@ public class HoursRecalculationService {
         String lastFailure = null;
         String preferredRoom = scheduleRepository.findByTeacherLoadId(load.getId()).stream()
                 .map(Schedule::getClassroom).filter(r -> r != null && !r.isBlank()).findFirst().orElse(null);
+        boolean spreadAcrossWeeks = hours > 2 || pending.isEmpty();
         while (placedHours < hours) {
-            CalendarSlotFinder.Outcome outcome = calendar.find(new CalendarSlotFinder.Request(load, teacherId,
-                    from, semEnd, semester, preferredRoom, -1, MAX_SAME_LOAD_PER_DAY));
+            UnresolvedReschedule transfer = nextTransfer < transfers.size() ? transfers.get(nextTransfer) : null;
+            var request = new CalendarSlotFinder.Request(load, teacherId, from, semEnd, semester,
+                    preferredRoom, -1, MAX_SAME_LOAD_PER_DAY);
+            CalendarSlotFinder.Outcome outcome = transfer == null
+                    ? calendar.findForPace(request, hours - placedHours > 2, spreadAcrossWeeks)
+                    : calendar.find(request);
             if (!outcome.found()) {
                 lastFailure = outcome.diagnostics().describe(CalendarSlotFinder.weekCap(load.getGroup()));
                 break;
@@ -411,7 +424,7 @@ public class HoursRecalculationService {
                 unresolved.add("Окно у группы " + load.getGroup().getName() + " · " + slot.date()
                         + ". Для занятия «" + load.getDiscipline().getName() + "» не нашлось места без окна.");
             }
-            UnresolvedReschedule transfer = nextTransfer < transfers.size() ? transfers.get(nextTransfer++) : null;
+            if (transfer != null) nextTransfer++;
             int requestedHours = transfer == null || nz(transfer.getHours()) <= 0 ? 2 : transfer.getHours();
             int lessonHours = Math.min(hours - placedHours, Math.min(2, requestedHours));
             String reason = transfer == null ? ADDED_REASON : eventReasons.get(transfer.getSpecialEventId());
@@ -491,37 +504,38 @@ public class HoursRecalculationService {
                              boolean dryRun, List<Change> cancelled, List<Change> added, Map<Long, Set<LocalDate>> holes) {
         TeacherLoad load = plan.load();
         List<Occurrence> candidates = new ArrayList<>(plan.future());
-        candidates.sort((a, b) -> {
-            int c = b.date().compareTo(a.date());
-            return c != 0 ? c : b.schedule().getStartTime().compareTo(a.schedule().getStartTime());
-        });
+        Long groupId = load.getGroup().getId();
+        int semester = candidates.isEmpty() ? 0 : AcademicYearUtil.semesterOfDate(candidates.getFirst().date());
+        var pace = calendar.pace(load, semester, !plan.completed());
+        int lunch = calendar.lunchSlots(load.getGroup());
         int removed = 0;
-        boolean progress = true;
-        while (removed < surplusHours && progress) {
-            progress = false;
-            for (Occurrence o : new ArrayList<>(candidates)) {
-                if (removed >= surplusHours) break;
-                if (o.hours() > surplusHours - removed) continue;
-                int pairIdx = GenerationGrid.pairIndex(o.schedule().getStartTime());
-                TreeSet<Integer> groupPairs = calendar.pairsOfGroup(load.getGroup().getId(), o.date());
-                if (!groupPairs.isEmpty() && pairIdx != groupPairs.last()) continue;
-                cancelOccurrence(plan, o, calendar, dryRun, cancelled);
-                candidates.remove(o);
-                removed += o.hours();
-                progress = true;
+        while (removed < surplusHours) {
+            int remaining = surplusHours - removed;
+            Occurrence best = candidates.stream().filter(occurrence -> occurrence.hours() <= remaining)
+                    .min(Comparator.<Occurrence>comparingDouble(occurrence -> {
+                                int count = calendar.groupDayCount(groupId, occurrence.date());
+                                int slots = CalendarSlotFinder.Calendar.pairMask(calendar.groupPairs(groupId, occurrence.date()));
+                                int source = GenerationGrid.slotsBetween(occurrence.schedule().getStartTime(), occurrence.schedule().getEndTime());
+                                int extraWindows = Integer.bitCount(GenerationGrid.windows(slots & ~source, lunch)
+                                        & ~GenerationGrid.windows(slots, lunch));
+                                return pace.changeCost(occurrence.date(), Math.max(1, count), -1, false) + 12 * extraWindows;
+                            }).thenComparing(Occurrence::date, Comparator.reverseOrder())
+                            .thenComparing(occurrence -> occurrence.schedule().getStartTime(), Comparator.reverseOrder()))
+                    .orElse(null);
+            if (best == null) break;
+            TreeSet<Integer> slots = calendar.pairsOfGroup(groupId, best.date());
+            int pairIdx = GenerationGrid.pairIndex(best.schedule().getStartTime());
+            if (!slots.isEmpty() && pairIdx != slots.first() && pairIdx != slots.last()) {
+                holes.computeIfAbsent(groupId, key -> new TreeSet<>()).add(best.date());
             }
-        }
-        // часы кончились снимаем и из середины дня а окно потом закроем
-        for (Occurrence o : new ArrayList<>(candidates)) {
-            if (removed >= surplusHours) break;
-            if (o.hours() > surplusHours - removed) continue;
-            cancelOccurrence(plan, o, calendar, dryRun, cancelled);
-            holes.computeIfAbsent(load.getGroup().getId(), k -> new TreeSet<>()).add(o.date());
-            candidates.remove(o);
-            removed += o.hours();
+            cancelOccurrence(plan, best, calendar, dryRun, cancelled);
+            pace.removed(best.date());
+            candidates.remove(best);
+            removed += best.hours();
         }
         if (removed < surplusHours && !candidates.isEmpty()) {
-            Occurrence occurrence = candidates.getFirst();
+            Occurrence occurrence = candidates.stream().max(Comparator.comparing(Occurrence::date)
+                    .thenComparing(item -> item.schedule().getStartTime())).orElseThrow();
             int reduction = surplusHours - removed;
             shortenOccurrence(occurrence, occurrence.hours() - reduction, dryRun, cancelled, added);
             removed += reduction;

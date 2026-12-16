@@ -13,6 +13,7 @@ import com.karyakina.schedule.repository.ScheduleRepository;
 import com.karyakina.schedule.repository.SickLeaveRepository;
 import com.karyakina.schedule.repository.SpecialEventRepository;
 import com.karyakina.schedule.service.generator.GenerationGrid;
+import com.karyakina.schedule.service.generator.GroupLoadBalance;
 import com.karyakina.schedule.service.generator.TeacherAvailability;
 import com.karyakina.schedule.util.AcademicYearUtil;
 import com.karyakina.schedule.util.ScheduleOccurrence;
@@ -23,6 +24,7 @@ import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -31,6 +33,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 @Service
@@ -152,6 +155,7 @@ public class CalendarSlotFinder {
         private final List<GenerationGrid.Room> rooms;
         private final LocalTime[] globalLunch;
         private final Map<Long, Teacher> teachers = new HashMap<>();
+        private long nextTemporaryId = -1;
 
         Calendar(int academicYear, LocalDate from, LocalDate to, List<Schedule> schedules,
                  List<LessonInstance> instances, List<SpecialEvent> events, List<SickLeave> sickLeaves,
@@ -240,6 +244,12 @@ public class CalendarSlotFinder {
         public void occupy(Slot slot, TeacherLoad load, Long teacherId, Long scheduleId) {
             byDate.computeIfAbsent(slot.date(), k -> new ArrayList<>()).add(new Occ(scheduleId, load.getId(),
                     load.getGroup() != null ? load.getGroup().getId() : null, teacherId, slot.room(), slot.pairIdx()));
+        }
+
+        long occupyTemporarily(Slot slot, TeacherLoad load, Long teacherId) {
+            long id = nextTemporaryId--;
+            occupy(slot, load, teacherId, id);
+            return id;
         }
 
         public boolean isGroupBlocked(Long groupId, LocalDate date) {
@@ -345,11 +355,67 @@ public class CalendarSlotFinder {
         }
 
         public Outcome find(Request req) {
-            Outcome compact = search(req, false);
-            return compact.found() ? compact : search(req, true);
+            return find(req, null, false);
         }
 
-        private Outcome search(Request req, boolean allowWindows) {
+        Outcome findForPace(Request req, boolean canAddTwo, boolean spreadAcrossWeeks) {
+            return find(req, pace(req.load(), req.semester(), spreadAcrossWeeks), canAddTwo);
+        }
+
+        private Outcome find(Request req, Pace pace, boolean canAddTwo) {
+            Outcome compact = search(req, false, pace, canAddTwo);
+            return compact.found() ? compact : search(req, true, pace, canAddTwo);
+        }
+
+        Pace pace(TeacherLoad load, int semester, boolean spreadAcrossWeeks) {
+            return new Pace(load, semester, spreadAcrossWeeks);
+        }
+
+        final class Pace {
+            private final Long groupId;
+            private final boolean spreadAcrossWeeks;
+            private final TreeMap<LocalDate, Integer> teachingDays = new TreeMap<>();
+            private final TreeMap<LocalDate, Integer> loadPairs = new TreeMap<>();
+
+            Pace(TeacherLoad load, int semester, boolean spreadAcrossWeeks) {
+                this.groupId = load.getGroup().getId();
+                this.spreadAcrossWeeks = spreadAcrossWeeks;
+                if (!spreadAcrossWeeks) return;
+                for (LocalDate day : byDate.keySet()) {
+                    if (AcademicYearUtil.semesterOfDate(day) != semester || isGroupBlocked(groupId, day)) continue;
+                    LocalDate week = day.with(DayOfWeek.MONDAY);
+                    teachingDays.merge(week, 1, Integer::sum);
+                    int pairs = loadDayCount(load.getId(), day);
+                    if (pairs > 0) loadPairs.merge(week, pairs, Integer::sum);
+                }
+            }
+
+            double changeCost(LocalDate day, int dayPairs, int change, boolean canAddTwo) {
+                int dailyCost = dayPairs == 0 && canAddTwo ? GroupLoadBalance.dayCost(2) / 2
+                        : GroupLoadBalance.dayChange(dayPairs, change);
+                if (!spreadAcrossWeeks || teachingDays.isEmpty()) return 2.0 * dailyCost;
+
+                LocalDate week = day.with(DayOfWeek.MONDAY);
+                int days = teachingDays.getOrDefault(week, GenerationGrid.days());
+                int group = groupWeekCount(groupId, week);
+                int load = loadPairs.getOrDefault(week, 0);
+                double rhythm = change * (6.0 * (2 * group + change) + 10.0 * (2 * load + change)) / days;
+                double spacing = 0;
+                if (change < 0 ? load > 0 : load == 0) {
+                    var firstWeek = teachingDays.firstKey();
+                    var lastWeek = teachingDays.lastKey();
+                    spacing = GroupLoadBalance.weekGap(week, loadPairs.navigableKeySet(), firstWeek, lastWeek) / Math.max(1, load);
+                    if (change > 0) spacing /= ChronoUnit.WEEKS.between(firstWeek, lastWeek) + 1;
+                }
+                return 2.0 * dailyCost + rhythm - change * spacing;
+            }
+
+            void removed(LocalDate date) {
+                loadPairs.computeIfPresent(date.with(DayOfWeek.MONDAY), (week, count) -> count <= 1 ? null : count - 1);
+            }
+        }
+
+        private Outcome search(Request req, boolean allowWindows, Pace pace, boolean canAddTwo) {
             Diagnostics diag = new Diagnostics();
             TeacherLoad load = req.load();
             StudyGroup group = load.getGroup();
@@ -369,6 +435,7 @@ public class CalendarSlotFinder {
             LocalDate end = req.to().isAfter(to) ? to : req.to();
             Slot fallback = null;
             int fewestWindows = Integer.MAX_VALUE;
+            double bestDateCost = Double.POSITIVE_INFINITY;
             for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
                 if (!byDate.containsKey(d)) continue;
                 if (AcademicYearUtil.semesterOfDate(d) != req.semester()) continue;
@@ -384,7 +451,8 @@ public class CalendarSlotFinder {
                 }
                 if (groupWeekCount(groupId, d) >= weekCap) { diag.weekCap++; continue; }
                 TreeSet<Integer> pairs = groupPairs(groupId, d);
-                if (groupDayCount(groupId, d) >= GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) { diag.dayCap++; continue; }
+                int dayPairs = groupDayCount(groupId, d);
+                if (dayPairs >= GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) { diag.dayCap++; continue; }
                 int busy = pairMask(pairs);
                 int windows = GenerationGrid.windows(busy, lunch);
                 if (req.maxLoadPerDay() > 0 && loadDayCount(load.getId(), d) >= req.maxLoadPerDay()) {
@@ -422,12 +490,13 @@ public class CalendarSlotFinder {
                         best = new Slot(d, p, room, AcademicYearUtil.academicWeek(d, academicYear), newWindows > 0);
                     }
                 }
-                if (best != null) {
-                    if (bestWindows <= 1) return new Outcome(best, diag);
-                    if (bestWindows < fewestWindows) {
-                        fewestWindows = bestWindows;
-                        fallback = best;
-                    }
+                if (best == null) continue;
+                if (pace == null && bestWindows <= 1) return new Outcome(best, diag);
+                double dateCost = pace == null ? 0 : pace.changeCost(d, dayPairs, 1, canAddTwo);
+                if (bestWindows < fewestWindows || (bestWindows == fewestWindows && dateCost < bestDateCost)) {
+                    fewestWindows = bestWindows;
+                    bestDateCost = dateCost;
+                    fallback = best;
                 }
             }
             return new Outcome(fallback, diag);

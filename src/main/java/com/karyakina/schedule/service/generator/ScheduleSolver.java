@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 @Component
 public class ScheduleSolver {
@@ -33,8 +34,9 @@ public class ScheduleSolver {
         long deadline = System.currentTimeMillis() + Math.max(1000L, maxMillis);
         SolverResult best = null;
         for (int restart = 0; restart < input.config().restarts(); restart++) {
+            boolean startWithBalancedDays = input.config().restarts() == 1 || restart % 2 != 0;
             SolverResult candidate = runOnce(input, preOccupy,
-                    new Random(input.config().randomSeed() + restart * 7919L), deadline);
+                    new Random(input.config().randomSeed() + (restart / 2) * 7919L), deadline, startWithBalancedDays);
             if (candidate.betterThan(best)) {
                 best = candidate;
             }
@@ -47,16 +49,15 @@ public class ScheduleSolver {
     }
 
     private SolverResult runOnce(SolverInput input, Consumer<OccupancyIndex> preOccupy,
-                                 Random random, long deadline) {
+                                 Random random, long deadline, boolean startWithBalancedDays) {
         SolverConfig config = input.config();
-        SoftScorer scorer = new SoftScorer(config);
+        SoftScorer scorer = new SoftScorer(config, startWithBalancedDays);
         OccupancyIndex index = new OccupancyIndex(config);
         preOccupy.accept(index);
 
         Map<Long, SolverInput.GroupRef> groups = input.groupsById();
         Map<Long, SolverInput.TeacherRef> teachers = input.teachersById();
         Map<Long, List<GenerationGrid.Room>> roomsByDemand = suitableRooms(input);
-        Map<Long, Double> targetPerDay = targetPairsPerDay(input);
 
         List<SolverResult.PlacedPair> placed = new ArrayList<>();
         Map<Long, Integer> missing = new HashMap<>();
@@ -71,12 +72,11 @@ public class ScheduleSolver {
             }
             List<GenerationGrid.Room> rooms = roomsByDemand.getOrDefault(demand.loadId(), List.of());
             EnumMap<OccupancyIndex.Violation, Integer> stats = new EnumMap<>(OccupancyIndex.Violation.class);
-            double target = targetPerDay.getOrDefault(group.id(), 1.0);
 
-            Placement placement = bestPlacement(index, scorer, demand, group, teacher, rooms, target, random, stats);
+            Placement placement = bestPlacement(index, scorer, demand, group, teacher, rooms, random, stats);
             if (placement == null && System.currentTimeMillis() < deadline) {
                 placement = tryEject(index, scorer, input, demand, group, teacher, rooms,
-                        targetPerDay, placed, roomsByDemand);
+                        placed, roomsByDemand);
             }
             if (placement == null) {
                 registerMissing(missing, blockStats, demand.loadId(), dominantReason(stats, rooms.isEmpty()));
@@ -89,9 +89,10 @@ public class ScheduleSolver {
             placed.add(pair);
         }
 
-        localSearch(index, scorer, input, placed, roomsByDemand, targetPerDay, random, deadline);
-        retryUnplaced(index, scorer, input, placed, missing, roomsByDemand, targetPerDay, random, deadline);
-        repairGroupGaps(index, scorer, input, placed, roomsByDemand, targetPerDay);
+        localSearch(index, scorer, input, placed, roomsByDemand, random, deadline);
+        retryUnplaced(index, scorer, input, placed, missing, roomsByDemand, random, deadline);
+        repairGroupGaps(index, scorer, input, placed, roomsByDemand);
+        balanceGroupDays(index, scorer, input, placed, roomsByDemand);
 
         SoftScorer.Metrics metrics = scorer.evaluate(placed);
         int undesired = 0;
@@ -111,6 +112,13 @@ public class ScheduleSolver {
             return windows;
         }).sum();
         values.put("groupGaps", groupWindows);
+        int singlePairDays = 0;
+        for (long groupId : groups.keySet()) {
+            for (int day = 0; day < GenerationGrid.days(); day++) {
+                if (index.groupDayCount(groupId, day) == 1) singlePairDays++;
+            }
+        }
+        values.put("singlePairDays", singlePairDays);
         List<SolverResult.Unplaced> unplaced = buildUnplaced(input, missing, blockStats);
         placed.sort(Comparator.comparingInt(SolverResult.PlacedPair::dayIndex)
                 .thenComparingInt(SolverResult.PlacedPair::pairIndex)
@@ -128,10 +136,9 @@ public class ScheduleSolver {
                                     SolverInput.GroupRef group,
                                     SolverInput.TeacherRef teacher,
                                     List<GenerationGrid.Room> rooms,
-                                    double targetPerDay,
                                     Random random,
                                     Map<OccupancyIndex.Violation, Integer> stats) {
-        return bestPlacement(index, scorer, demand, group, teacher, rooms, targetPerDay, random, stats, -1, -1);
+        return bestPlacement(index, scorer, demand, group, teacher, rooms, random, stats, -1, -1);
     }
 
     private Placement bestPlacement(OccupancyIndex index,
@@ -140,7 +147,6 @@ public class ScheduleSolver {
                                     SolverInput.GroupRef group,
                                     SolverInput.TeacherRef teacher,
                                     List<GenerationGrid.Room> rooms,
-                                    double targetPerDay,
                                     Random random,
                                     Map<OccupancyIndex.Violation, Integer> stats,
                                     int forbiddenDay,
@@ -155,7 +161,7 @@ public class ScheduleSolver {
                     OccupancyIndex.Violation violation = index.check(demand, group, teacher, room, day, pair);
                     if (violation == OccupancyIndex.Violation.NONE) {
                         double penalty = scorer.placementPenalty(index, demand, group, teacher, room,
-                                day, pair, targetPerDay);
+                                day, pair);
                         candidates.add(new Placement(day, pair, room, penalty));
                         break;
                     }
@@ -187,7 +193,6 @@ public class ScheduleSolver {
                                SolverInput.GroupRef group,
                                SolverInput.TeacherRef teacher,
                                List<GenerationGrid.Room> rooms,
-                               Map<Long, Double> targetPerDay,
                                List<SolverResult.PlacedPair> placed,
                                Map<Long, List<GenerationGrid.Room>> roomsByDemand) {
         Map<Long, SolverInput.Demand> demandById = new HashMap<>();
@@ -221,7 +226,7 @@ public class ScheduleSolver {
                         }
                         Placement alternative = bestPlacement(index, scorer, blockerDemand, blockerGroup,
                                 blockerTeacher, roomsByDemand.getOrDefault(blockerDemand.loadId(), List.of()),
-                                targetPerDay.getOrDefault(blockerGroup.id(), 1.0), null, null, day, pair);
+                                null, null, day, pair);
                         if (alternative == null) {
                             ok = false;
                             break;
@@ -271,7 +276,6 @@ public class ScheduleSolver {
                                List<SolverResult.PlacedPair> placed,
                                Map<Long, Integer> missing,
                                Map<Long, List<GenerationGrid.Room>> roomsByDemand,
-                               Map<Long, Double> targetPerDay,
                                Random random,
                                long deadline) {
         if (missing.isEmpty()) {
@@ -294,17 +298,16 @@ public class ScheduleSolver {
                 continue;
             }
             List<GenerationGrid.Room> rooms = roomsByDemand.getOrDefault(loadId, List.of());
-            double target = targetPerDay.getOrDefault(group.id(), 1.0);
 
             while (remaining > 0) {
                 if (System.currentTimeMillis() > deadline) {
                     missing.put(loadId, remaining);
                     return;
                 }
-                Placement placement = bestPlacement(index, scorer, demand, group, teacher, rooms, target, random, null);
+                Placement placement = bestPlacement(index, scorer, demand, group, teacher, rooms, random, null);
                 if (placement == null) {
                     placement = tryEject(index, scorer, input, demand, group, teacher, rooms,
-                            targetPerDay, placed, roomsByDemand);
+                            placed, roomsByDemand);
                 }
                 if (placement == null) {
                     break;
@@ -325,7 +328,6 @@ public class ScheduleSolver {
                              SolverInput input,
                              List<SolverResult.PlacedPair> placed,
                              Map<Long, List<GenerationGrid.Room>> roomsByDemand,
-                             Map<Long, Double> targetPerDay,
                              Random random,
                              long deadline) {
         if (placed.isEmpty()) {
@@ -350,14 +352,14 @@ public class ScheduleSolver {
             double temperature = initialTemperature * Math.pow(finalTemperature / initialTemperature, progress);
 
             if (placed.size() > 1 && random.nextInt(50) == 0) {
-                compactDayMove(index, scorer, demandById, groups, teachers, roomByName, roomsByDemand, targetPerDay,
+                compactDayMove(index, scorer, demandById, groups, teachers, roomByName, roomsByDemand,
                         placed, random, temperature);
             }
             if (placed.size() > 1 && random.nextInt(3) == 0) {
-                swapMove(index, scorer, demandById, groups, teachers, roomByName, targetPerDay, placed,
+                swapMove(index, scorer, demandById, groups, teachers, roomByName, placed,
                         random, temperature);
             } else {
-                relocateMove(index, scorer, demandById, groups, teachers, roomByName, roomsByDemand, targetPerDay,
+                relocateMove(index, scorer, demandById, groups, teachers, roomByName, roomsByDemand,
                         placed, random, temperature);
             }
         }
@@ -370,7 +372,6 @@ public class ScheduleSolver {
                                 Map<Long, SolverInput.TeacherRef> teachers,
                                 Map<String, GenerationGrid.Room> roomByName,
                                 Map<Long, List<GenerationGrid.Room>> roomsByDemand,
-                                Map<Long, Double> targetPerDay,
                                 List<SolverResult.PlacedPair> placed,
                                 Random random,
                                 double temperature) {
@@ -409,7 +410,6 @@ public class ScheduleSolver {
         if (group == null) {
             return;
         }
-        double target = targetPerDay.getOrDefault(groupId, 1.0);
 
         for (SolverResult.PlacedPair p : dayPairs) {
             if (demandById.get(p.loadId()) == null || teachers.get(p.teacherId()) == null) {
@@ -424,7 +424,7 @@ public class ScheduleSolver {
             SolverInput.Demand demand = demandById.get(p.loadId());
             SolverInput.TeacherRef teacher = teachers.get(p.teacherId());
             before += scorer.placementPenalty(index, demand, group, teacher, roomByName.get(p.room()),
-                    p.dayIndex(), p.pairIndex(), target);
+                    p.dayIndex(), p.pairIndex());
             index.place(p);
         }
         dayPairs.forEach(index::remove);
@@ -456,7 +456,7 @@ public class ScheduleSolver {
                     ok = false;
                     break;
                 }
-                attemptPenalty += scorer.placementPenalty(index, demand, group, teacher, room, dayIdx, targetPairIdx, target);
+                attemptPenalty += scorer.placementPenalty(index, demand, group, teacher, room, dayIdx, targetPairIdx);
                 SolverResult.PlacedPair moved = new SolverResult.PlacedPair(original.loadId(), original.groupId(),
                         original.disciplineId(), original.teacherId(), room.name(), dayIdx, targetPairIdx);
                 index.place(moved);
@@ -496,7 +496,6 @@ public class ScheduleSolver {
                               Map<Long, SolverInput.TeacherRef> teachers,
                               Map<String, GenerationGrid.Room> roomByName,
                               Map<Long, List<GenerationGrid.Room>> roomsByDemand,
-                              Map<Long, Double> targetPerDay,
                               List<SolverResult.PlacedPair> placed,
                               Random random,
                               double temperature) {
@@ -508,14 +507,13 @@ public class ScheduleSolver {
         if (demand == null || group == null || teacher == null) {
             return;
         }
-        double target = targetPerDay.getOrDefault(group.id(), 1.0);
 
         index.remove(current);
         double currentPenalty = scorer.placementPenalty(index, demand, group, teacher,
-                roomByName.get(current.room()), current.dayIndex(), current.pairIndex(), target);
+                roomByName.get(current.room()), current.dayIndex(), current.pairIndex());
 
         Placement alternative = bestPlacement(index, scorer, demand, group, teacher,
-                roomsByDemand.getOrDefault(demand.loadId(), List.of()), target, random, null);
+                roomsByDemand.getOrDefault(demand.loadId(), List.of()), random, null);
 
         boolean accept;
         if (alternative == null) {
@@ -542,7 +540,6 @@ public class ScheduleSolver {
                           Map<Long, SolverInput.GroupRef> groups,
                           Map<Long, SolverInput.TeacherRef> teachers,
                           Map<String, GenerationGrid.Room> roomByName,
-                          Map<Long, Double> targetPerDay,
                           List<SolverResult.PlacedPair> placed,
                           Random random,
                           double temperature) {
@@ -564,15 +561,13 @@ public class ScheduleSolver {
         }
         GenerationGrid.Room room1 = roomByName.get(p1.room());
         GenerationGrid.Room room2 = roomByName.get(p2.room());
-        double target1 = targetPerDay.getOrDefault(g1.id(), 1.0);
-        double target2 = targetPerDay.getOrDefault(g2.id(), 1.0);
 
         index.remove(p1);
         index.remove(p2);
 
         double originalPenalty = scorer.placementPenalty(index, d1, g1, t1, room1,
-                p1.dayIndex(), p1.pairIndex(), target1)
-                + scorer.placementPenalty(index, d2, g2, t2, room2, p2.dayIndex(), p2.pairIndex(), target2);
+                p1.dayIndex(), p1.pairIndex())
+                + scorer.placementPenalty(index, d2, g2, t2, room2, p2.dayIndex(), p2.pairIndex());
 
         OccupancyIndex.Violation v1 = index.check(d1, g1, t1, room2, p2.dayIndex(), p2.pairIndex());
         OccupancyIndex.Violation v2 = index.check(d2, g2, t2, room1, p1.dayIndex(), p1.pairIndex());
@@ -583,8 +578,8 @@ public class ScheduleSolver {
         }
 
         double swappedPenalty = scorer.placementPenalty(index, d1, g1, t1, room2,
-                p2.dayIndex(), p2.pairIndex(), target1)
-                + scorer.placementPenalty(index, d2, g2, t2, room1, p1.dayIndex(), p1.pairIndex(), target2);
+                p2.dayIndex(), p2.pairIndex())
+                + scorer.placementPenalty(index, d2, g2, t2, room1, p1.dayIndex(), p1.pairIndex());
 
         double delta = swappedPenalty - originalPenalty;
         boolean accept = delta < -0.001 || random.nextDouble() < Math.exp(-delta / temperature);
@@ -608,8 +603,7 @@ public class ScheduleSolver {
                                  SoftScorer scorer,
                                  SolverInput input,
                                  List<SolverResult.PlacedPair> placed,
-                                 Map<Long, List<GenerationGrid.Room>> roomsByDemand,
-                                 Map<Long, Double> targetPerDay) {
+                                 Map<Long, List<GenerationGrid.Room>> roomsByDemand) {
         Map<Long, SolverInput.Demand> demandById = new HashMap<>();
         input.demands().forEach(d -> demandById.put(d.loadId(), d));
         Map<Long, SolverInput.GroupRef> groups = input.groupsById();
@@ -627,7 +621,6 @@ public class ScheduleSolver {
             if (group == null) {
                 return;
             }
-            double target = targetPerDay.getOrDefault(groupId, 1.0);
 
             if (compactExactly(index, day, group, demandById, teachers, roomsByDemand, placed)) {
                 continue;
@@ -643,8 +636,8 @@ public class ScheduleSolver {
             SolverInput.TeacherRef teacher = teachers.get(edge.teacherId());
             index.remove(edge);
             Placement alternative = demand == null || teacher == null ? null
-                    : bestNoGapPlacement(index, scorer, demand, group, teacher,
-                    roomsByDemand.getOrDefault(edge.loadId(), List.of()), target, dayIdx);
+                    : bestRepairPlacement(index, scorer, demand, group, teacher,
+                    roomsByDemand.getOrDefault(edge.loadId(), List.of()), candidateDay -> true);
             if (alternative != null) {
                 placed.remove(edge);
                 SolverResult.PlacedPair moved = new SolverResult.PlacedPair(edge.loadId(), edge.groupId(),
@@ -731,32 +724,74 @@ public class ScheduleSolver {
         return false;
     }
 
-    private Placement bestNoGapPlacement(OccupancyIndex index,
-                                         SoftScorer scorer,
-                                         SolverInput.Demand demand,
-                                         SolverInput.GroupRef group,
-                                         SolverInput.TeacherRef teacher,
-                                         List<GenerationGrid.Room> rooms,
-                                         double targetPerDay,
-                                         int sourceDay) {
+    private void balanceGroupDays(OccupancyIndex index, SoftScorer scorer, SolverInput input,
+                              List<SolverResult.PlacedPair> placed,
+                              Map<Long, List<GenerationGrid.Room>> roomsByDemand) {
+        Map<Long, SolverInput.Demand> demandById = new HashMap<>();
+        input.demands().forEach(demand -> demandById.put(demand.loadId(), demand));
+        var groups = input.groupsById();
+        var teachers = input.teachersById();
+        boolean changed;
+        do {
+            changed = false;
+            for (int i = 0; i < placed.size(); i++) {
+                var current = placed.get(i);
+                var group = groups.get(current.groupId());
+                int day = current.dayIndex();
+                int count = index.groupDayCount(group.id(), day);
+                if (count == 2) continue;
+                boolean[] line = index.groupTimeline(group.id());
+                int before = Integer.bitCount(dayWindows(line, group, day));
+                index.remove(current);
+                Placement destination = null;
+                if (Integer.bitCount(dayWindows(line, group, day)) <= before) {
+                    destination = bestRepairPlacement(index, scorer, demandById.get(current.loadId()), group,
+                            teachers.get(current.teacherId()), roomsByDemand.getOrDefault(current.loadId(), List.of()),
+                            candidateDay -> {
+                                if (candidateDay == day) return false;
+                                int otherCount = index.groupDayCount(group.id(), candidateDay);
+                                return GroupLoadBalance.dayChange(count, -1)
+                                        + GroupLoadBalance.dayChange(otherCount, 1) < 0;
+                            });
+                }
+                if (destination == null) {
+                    index.place(current);
+                    continue;
+                }
+                var moved = new SolverResult.PlacedPair(current.loadId(), current.groupId(), current.disciplineId(),
+                        current.teacherId(), destination.room().name(), destination.dayIdx(), destination.pairIdx());
+                index.place(moved);
+                placed.set(i, moved);
+                changed = true;
+            }
+        } while (changed);
+    }
+
+    private Placement bestRepairPlacement(OccupancyIndex index, SoftScorer scorer, SolverInput.Demand demand,
+                                          SolverInput.GroupRef group, SolverInput.TeacherRef teacher,
+                                          List<GenerationGrid.Room> rooms, IntPredicate allowedDay) {
         boolean[] line = index.groupTimeline(group.id());
         Placement best = null;
         for (int day = 0; day < GenerationGrid.days(); day++) {
+            if (!allowedDay.test(day)) continue;
             for (int pair = 0; pair < GenerationGrid.pairsPerDay(); pair++) {
                 int flat = GenerationGrid.flat(day, pair);
                 if (line[flat]) continue;
                 line[flat] = true;
-                boolean gap = dayWindows(line, group, day) != 0;
+                boolean createsGap = dayWindows(line, group, day) != 0;
                 line[flat] = false;
-                if (gap) continue;
+                if (createsGap) continue;
                 for (GenerationGrid.Room room : rooms) {
-                    if (index.check(demand, group, teacher, room, day, pair) == OccupancyIndex.Violation.NONE) {
-                        double penalty = scorer.placementPenalty(index, demand, group, teacher, room, day, pair, targetPerDay);
+                    var violation = index.check(demand, group, teacher, room, day, pair);
+                    if (violation == OccupancyIndex.Violation.NONE) {
+                        double penalty = scorer.placementPenalty(index, demand, group, teacher, room, day, pair);
                         if (best == null || penalty < best.penalty()) {
                             best = new Placement(day, pair, room, penalty);
                         }
                         break;
                     }
+                    if (violation != OccupancyIndex.Violation.ROOM_BUSY
+                            && violation != OccupancyIndex.Violation.ROOM_CAPACITY) break;
                 }
             }
         }
@@ -857,13 +892,6 @@ public class ScheduleSolver {
         return result;
     }
 
-    private Map<Long, Double> targetPairsPerDay(SolverInput input) {
-        Map<Long, Integer> totals = new HashMap<>();
-        input.demands().forEach(d -> totals.merge(d.groupId(), d.pairsPerWeek(), Integer::sum));
-        Map<Long, Double> target = new HashMap<>();
-        totals.forEach((groupId, total) -> target.put(groupId, total / (double) GenerationGrid.days()));
-        return target;
-    }
 
     private void registerMissing(Map<Long, Integer> missing,
                                  Map<Long, Map<SolverResult.Reason, Integer>> blockStats,

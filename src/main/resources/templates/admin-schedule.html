@@ -653,7 +653,12 @@ function renderRecalc(r, applied) {
         + ' — семестр ' + r.semester + ', ' + r.academicYear + '/' + (r.academicYear + 1);
     let html = '<p>Проверено нагрузок: <b>' + r.loadsChecked + '</b>. Расхождений с планом: <b>' + r.imbalances.length
         + '</b>. ' + (applied ? 'Добавлено' : 'Будет добавлено') + ' пар: <b>' + r.added.length + '</b>, '
-        + (applied ? 'снято' : 'будет снято') + ': <b>' + r.cancelled.length + '</b>.</p>';
+        + (applied ? 'снято' : 'будет снято') + ': <b>' + r.cancelled.length + '</b>'
+        + (r.moved ? ', ' + (applied ? 'перенесено для выравнивания' : 'будет перенесено для выравнивания')
+            + ': <b>' + r.moved + '</b>' : '') + '.</p>';
+    if (!applied && (r.added.length || r.cancelled.length)) {
+        html += '<p>После изменения часов пересчёт также проверит, можно ли равномернее распределить будущие пары.</p>';
+    }
     if (r.imbalances.length) {
         html += '<table class="table" style="width:100%; font-size:0.82rem;"><thead><tr><th>Дисциплина</th><th>Группа</th>'
             + '<th>Преподаватель</th><th>Цель, ч</th><th>Вычитано, ч</th><th>Впереди, ч</th><th>Баланс, ч</th></tr></thead><tbody>';
@@ -688,7 +693,7 @@ function renderRecalc(r, applied) {
     }
     document.getElementById('recalcBody').innerHTML = html;
     const apply = document.getElementById('recalcApplyBtn');
-    apply.style.display = applied || (!r.added.length && !r.cancelled.length) ? 'none' : '';
+    apply.style.display = applied || (!r.added.length && !r.cancelled.length && !r.moved) ? 'none' : '';
     apply.onclick = async () => {
         apply.disabled = true;
         try {

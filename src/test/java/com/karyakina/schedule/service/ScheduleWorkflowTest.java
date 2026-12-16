@@ -392,6 +392,113 @@ class ScheduleWorkflowTest {
     }
 
     @Test
+    void balancesFourAndOneInTheSameWeekWithoutChangingHoursOrTheManualLesson() {
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        LocalDate start = end.with(DayOfWeek.MONDAY);
+        LocalDate next = start.plusDays(1);
+        when(clock.instant()).thenReturn(start.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 8, 0);
+        for (int pairIdx = 0; pairIdx < 4; pairIdx++) {
+            var generated = pair(load, start, pairIdx, "1");
+            generated.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+            schedules.save(generated);
+        }
+        var anchorLoad = newLoad(newTeacher("Второй преподаватель"), group, subject);
+        plan(anchorLoad, 2, 0);
+        var anchor = pair(anchorLoad, next, 0, "1");
+
+        var preview = recalculation.recalculate(YEAR, 1, null, true);
+        assertThat(preview.moved()).isOne();
+        assertThat(calendar.getRange(start, start, YEAR, null, group.getId(), false).lessons()).hasSize(4);
+        assertThat(calendar.getRange(next, next, YEAR, null, group.getId(), false).lessons()).hasSize(1);
+
+        var result = recalculation.recalculate(YEAR, 1, null, false);
+        assertThat(result.moved()).isOne();
+        assertThat(result.added()).isEmpty();
+        assertThat(result.cancelled()).isEmpty();
+        var lessons = calendar.getRange(start, end, YEAR, null, group.getId(), false).lessons();
+        assertThat(lessons).hasSize(5);
+        assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date))).satisfies(days -> {
+            assertThat(days.get(start)).hasSize(3);
+            assertThat(days.get(next)).hasSize(2).anyMatch(lesson -> anchor.getId().equals(lesson.scheduleId()));
+        });
+        assertThat(lessons.stream().mapToInt(MonthLessonDto::durationHours).sum()).isEqualTo(10);
+        assertThat(notices.findForTeacher(teacher.getId())).anySatisfy(notice ->
+                assertThat(notice.getMessage()).contains("Причина — Выравнивание нагрузки группы в семестре"));
+        assertThat(recalculation.recalculate(YEAR, 1, null, false).moved()).isZero();
+    }
+
+    @Test
+    void thinningRecurringLessonsLeavesClassesAcrossTheSemesterAtTheExactPlan() {
+        LocalDate start = AcademicYearUtil.semesterStart(1, YEAR);
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        when(clock.instant()).thenReturn(start.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 20, 0);
+        for (int pairIdx = 0; pairIdx < 2; pairIdx++) {
+            timetable.createSchedule(load.getId(), DayOfWeek.MONDAY, GenerationGrid.start(pairIdx), GenerationGrid.end(pairIdx),
+                    "1", null, YEAR, 1);
+        }
+
+        var result = recalculation.recalculate(YEAR, 1, null, false);
+        var lessons = calendar.getRange(start, end, YEAR, null, group.getId(), false).lessons();
+        assertThat(result.uncoveredLoadIds()).isEmpty();
+        assertThat(lessons).hasSize(10);
+        assertThat(lessons.stream().map(lesson -> lesson.date().getMonthValue()).distinct())
+                .containsExactly(9, 10, 11, 12);
+        assertThat(lessons.stream().mapToInt(MonthLessonDto::durationHours).sum()).isEqualTo(20);
+        assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date)).values())
+                .allSatisfy(day -> assertThat(day.size()).isBetween(2, 4));
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isZero();
+    }
+
+    @Test
+    void movesAlreadyPlannedPairsFromOneBusyWeekAcrossTheSemester() {
+        LocalDate start = AcademicYearUtil.semesterStart(1, YEAR);
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        LocalDate firstMonday = start.with(java.time.temporal.TemporalAdjusters.nextOrSame(DayOfWeek.MONDAY));
+        when(clock.instant()).thenReturn(start.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 16, 0);
+        for (int day = 0; day < 4; day++) {
+            for (int pairIdx = 0; pairIdx < 2; pairIdx++) {
+                var generated = pair(load, firstMonday.plusDays(day), pairIdx, "1");
+                generated.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+                schedules.save(generated);
+            }
+        }
+
+        var result = recalculation.recalculate(YEAR, 1, null, false);
+        var lessons = calendar.getRange(start, end, YEAR, null, group.getId(), false).lessons();
+        assertThat(result.added()).isEmpty();
+        assertThat(result.cancelled()).isEmpty();
+        assertThat(result.moved()).isPositive();
+        assertThat(lessons).hasSize(8).anyMatch(lesson -> lesson.date().isAfter(end.minusWeeks(5)));
+        assertThat(lessons.stream().map(lesson -> AcademicYearUtil.academicWeek(lesson.date(), YEAR)).distinct().count()).isEqualTo(4);
+        assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date)).values())
+                .allSatisfy(day -> assertThat(day).hasSize(2));
+        assertThat(lessons.stream().mapToInt(MonthLessonDto::durationHours).sum()).isEqualTo(16);
+    }
+
+    @Test
+    void placingAWaitingLoadUsesTheSemesterAndGroupsLessonsIntoTeachingDays() {
+        LocalDate start = AcademicYearUtil.semesterStart(1, YEAR);
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        when(clock.instant()).thenReturn(start.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 24, 0);
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1).teacherLoadId(load.getId())
+                .hours(24).reason("Автосоставление").build());
+
+        var result = recalculation.recalculate(YEAR, 1, null, false);
+        var lessons = calendar.getRange(start, end, YEAR, null, group.getId(), false).lessons();
+        assertThat(result.uncoveredLoadIds()).isEmpty();
+        assertThat(lessons).hasSize(12).anyMatch(lesson -> lesson.date().isBefore(start.plusWeeks(4)))
+                .anyMatch(lesson -> lesson.date().isAfter(end.minusWeeks(4)));
+        assertThat(lessons.stream().mapToInt(MonthLessonDto::durationHours).sum()).isEqualTo(24);
+        assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date)).values())
+                .allSatisfy(day -> assertThat(day.size()).isBetween(2, 4));
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+    }
+
+    @Test
     void liveRecalculationReportsAnUnavoidableWindow() {
         LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
         while (!AcademicYearUtil.isWorkDay(end) || AcademicYearUtil.isVacation(end)) end = end.minusDays(1);

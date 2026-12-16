@@ -62,15 +62,15 @@ public class SchedulePaceService {
             }
             log.info("Weekly hours recalculation: {} loads checked, +{} pairs, -{} pairs, {} unresolved",
                     result.loadsChecked(), result.added().size(), result.cancelled().size(), result.unresolved().size());
-            if (!result.added().isEmpty() || !result.cancelled().isEmpty() || !result.unresolved().isEmpty()) {
+            if (!result.added().isEmpty() || !result.cancelled().isEmpty() || result.moved() > 0 || !result.unresolved().isEmpty()) {
                 notificationRepository.save(Notification.builder()
                         .forAdmins(true)
                         .type(Notification.Type.INFO)
                         .title("Пересчёт расписания по часам")
                         .message("Проверено нагрузок: " + result.loadsChecked() + ". Добавлено пар: "
                                 + result.added().size() + ", снято лишних: " + result.cancelled().size()
-                                + ", не удалось разместить: " + result.unresolved().size()
-                                + (result.unresolved().isEmpty() ? "." : " (см. «облако» не вставших пар)."))
+                                + ", перенесено для выравнивания: " + result.moved()
+                                + ", нагрузок в очереди: " + result.uncoveredLoadIds().size() + ".")
                         .linkUrl("/admin/schedule")
                         .build());
             }

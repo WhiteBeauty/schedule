@@ -608,6 +608,11 @@ public class ScheduleGeneratorService {
                         + ". Решатель оставил их, чтобы сохранить размещённые занятия.");
             }
 
+            int singlePairDays = solution.metrics().getOrDefault("singlePairDays", 0);
+            if (singlePairDays > 0) {
+                warnings.add("В недельной сетке осталось дней с одной парой: " + singlePairDays
+                        + ". При пересчёте по датам система попробует объединить их с другими занятиями.");
+            }
             metrics.putAll(solution.metrics());
             metrics.put("unresolvedLoads", solution.unplaced().size());
             metrics.put("missingPairs", solution.missingPairs());

@@ -40,6 +40,46 @@ public class SyntheticGapTest {
     }
 
     @Test
+    void fivePairsAreDistributedOverTwoDaysWithoutASinglePair() {
+        var group = new SolverInput.GroupRef(1L, "Группа", 10, 4, 18, Set.of());
+        var teachers = List.of(new SolverInput.TeacherRef(1L, "Первый", Set.of()),
+                new SolverInput.TeacherRef(2L, "Второй", Set.of()));
+        var demands = List.of(new SolverInput.Demand(1L, 1L, 1L, "Первый предмет", 1L, 3, 6, Set.of(), Set.of(), null),
+                new SolverInput.Demand(2L, 1L, 2L, "Второй предмет", 2L, 2, 4, Set.of(), Set.of(), null));
+        var input = new SolverInput(List.of(group), teachers, List.of(new GenerationGrid.Room("101", 30)),
+                demands, SolverConfig.defaults());
+        var solver = new ScheduleSolver();
+        solver.setMaxMillis(1000);
+        var result = solver.solve(input);
+
+        Map<Integer, Integer> days = new HashMap<>();
+        result.placed().forEach(pair -> days.merge(pair.dayIndex(), 1, Integer::sum));
+        assertEquals(List.of(2, 3), days.values().stream().sorted().toList());
+        assertEquals(0, result.missingPairs());
+        assertEquals(0, result.metrics().get("singlePairDays"));
+        assertEquals(0, recomputeGroupGaps(result));
+    }
+
+    @Test
+    void aRestrictedTeacherKeepsAnUnavoidableSinglePair() {
+        var monday = new TeacherAvailability(Set.of(1, 2, 3, 4), Set.of(), 0, Set.of(), Set.of());
+        var tuesday = new TeacherAvailability(Set.of(0, 2, 3, 4), Set.of(), 0, Set.of(), Set.of());
+        var input = new SolverInput(List.of(new SolverInput.GroupRef(1L, "Группа", 10, 4, 18, Set.of())),
+                List.of(new SolverInput.TeacherRef(1L, "Первый", Set.of(), monday),
+                        new SolverInput.TeacherRef(2L, "Второй", Set.of(), tuesday)),
+                List.of(new GenerationGrid.Room("101", 30)),
+                List.of(new SolverInput.Demand(1L, 1L, 1L, "Первый предмет", 1L, 1, 2, Set.of(), Set.of(), null),
+                        new SolverInput.Demand(2L, 1L, 2L, "Второй предмет", 2L, 1, 2, Set.of(), Set.of(), null)),
+                SolverConfig.defaults());
+        var solver = new ScheduleSolver();
+        solver.setMaxMillis(1000);
+        var result = solver.solve(input);
+        assertEquals(2, result.placed().size());
+        assertEquals(0, result.missingPairs());
+        assertEquals(2, result.metrics().get("singlePairDays"));
+    }
+
+    @Test
     void anUnavoidableWindowKeepsBothLessons() {
         Set<Integer> otherDays = Set.of(1, 2, 3, 4);
         var firstOnly = new TeacherAvailability(otherDays, Set.of(), 0, Set.of(1, 2, 3, 4), Set.of());

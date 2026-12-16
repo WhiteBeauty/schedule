@@ -40,7 +40,7 @@ import java.util.TreeSet;
 @RequiredArgsConstructor
 public class CalendarSlotFinder {
 
-    public static final int DEFAULT_GROUP_WEEK_CAP = 18;
+    public static final int PREFERRED_GROUP_WEEK_LOAD = 18;
 
     private final ScheduleRepository scheduleRepository;
     private final LessonInstanceRepository instanceRepository;
@@ -70,7 +70,8 @@ public class CalendarSlotFinder {
 
     public static int weekCap(StudyGroup group) {
         return group != null && group.getMaxWeeklyPairs() != null && group.getMaxWeeklyPairs() > 0
-                ? Math.min(group.getMaxWeeklyPairs(), GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK) : DEFAULT_GROUP_WEEK_CAP;
+                ? Math.min(group.getMaxWeeklyPairs(), GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK)
+                : GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK;
     }
 
     public record Request(TeacherLoad load, Long teacherId, LocalDate from, LocalDate to, int semester,
@@ -362,9 +363,17 @@ public class CalendarSlotFinder {
             return find(req, pace(req.load(), req.semester(), spreadAcrossWeeks), canAddTwo);
         }
 
+        Outcome findPacedWithoutWindows(Request req) {
+            return search(req, false, pace(req.load(), req.semester(), true), false, -1);
+        }
+
+        Outcome findInPair(Request req, int pair, boolean allowWindows) {
+            return search(req, allowWindows, null, false, pair);
+        }
+
         private Outcome find(Request req, Pace pace, boolean canAddTwo) {
-            Outcome compact = search(req, false, pace, canAddTwo);
-            return compact.found() ? compact : search(req, true, pace, canAddTwo);
+            Outcome compact = search(req, false, pace, canAddTwo, -1);
+            return compact.found() ? compact : search(req, true, pace, canAddTwo, -1);
         }
 
         Pace pace(TeacherLoad load, int semester, boolean spreadAcrossWeeks) {
@@ -374,12 +383,14 @@ public class CalendarSlotFinder {
         final class Pace {
             private final Long groupId;
             private final boolean spreadAcrossWeeks;
+            private final boolean preferEighteen;
             private final TreeMap<LocalDate, Integer> teachingDays = new TreeMap<>();
             private final TreeMap<LocalDate, Integer> loadPairs = new TreeMap<>();
 
             Pace(TeacherLoad load, int semester, boolean spreadAcrossWeeks) {
                 this.groupId = load.getGroup().getId();
                 this.spreadAcrossWeeks = spreadAcrossWeeks;
+                this.preferEighteen = load.getGroup().getMaxWeeklyPairs() == null;
                 if (!spreadAcrossWeeks) return;
                 for (LocalDate day : byDate.keySet()) {
                     if (AcademicYearUtil.semesterOfDate(day) != semester || isGroupBlocked(groupId, day)) continue;
@@ -393,11 +404,12 @@ public class CalendarSlotFinder {
             double changeCost(LocalDate day, int dayPairs, int change, boolean canAddTwo) {
                 int dailyCost = dayPairs == 0 && canAddTwo ? GroupLoadBalance.dayCost(2) / 2
                         : GroupLoadBalance.dayChange(dayPairs, change);
-                if (!spreadAcrossWeeks || teachingDays.isEmpty()) return 2.0 * dailyCost;
-
                 LocalDate week = day.with(DayOfWeek.MONDAY);
-                int days = teachingDays.getOrDefault(week, GenerationGrid.days());
                 int group = groupWeekCount(groupId, week);
+                double extraLoad = preferEighteen && group + Math.max(0, change) > PREFERRED_GROUP_WEEK_LOAD ? change * 12.0 : 0;
+                if (!spreadAcrossWeeks || teachingDays.isEmpty()) return 2.0 * dailyCost + extraLoad;
+
+                int days = teachingDays.getOrDefault(week, GenerationGrid.days());
                 int load = loadPairs.getOrDefault(week, 0);
                 double rhythm = change * (6.0 * (2 * group + change) + 10.0 * (2 * load + change)) / days;
                 double spacing = 0;
@@ -407,7 +419,7 @@ public class CalendarSlotFinder {
                     spacing = GroupLoadBalance.weekGap(week, loadPairs.navigableKeySet(), firstWeek, lastWeek) / Math.max(1, load);
                     if (change > 0) spacing /= ChronoUnit.WEEKS.between(firstWeek, lastWeek) + 1;
                 }
-                return 2.0 * dailyCost + rhythm - change * spacing;
+                return 2.0 * dailyCost + rhythm + extraLoad - change * spacing;
             }
 
             void removed(LocalDate date) {
@@ -415,7 +427,7 @@ public class CalendarSlotFinder {
             }
         }
 
-        private Outcome search(Request req, boolean allowWindows, Pace pace, boolean canAddTwo) {
+        private Outcome search(Request req, boolean allowWindows, Pace pace, boolean canAddTwo, int requiredPair) {
             Diagnostics diag = new Diagnostics();
             TeacherLoad load = req.load();
             StudyGroup group = load.getGroup();
@@ -464,6 +476,7 @@ public class CalendarSlotFinder {
                 int bestWindows = Integer.MAX_VALUE;
                 double bestScore = Double.MAX_VALUE;
                 for (int p = 0; p < GenerationGrid.pairsPerDay(); p++) {
+                    if (requiredPair >= 0 && p != requiredPair) continue;
                     if (d.equals(now.toLocalDate()) && !GenerationGrid.start(p).isAfter(now.toLocalTime())) continue;
                     if (pairs.contains(p)) { diag.groupBusy++; continue; }
                     if (isTeacherBusy(teacherId, d, p)) { diag.teacherBusy++; continue; }

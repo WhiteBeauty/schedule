@@ -71,7 +71,7 @@ public class ScheduleGeneratorService {
     private final GroupWindowService groupWindows;
 
     private static final int APPROX_WEEKS_PER_YEAR = 36;
-    private static final int GROUP_MAX_WEEKLY_PAIRS = 18;
+    private static final int GROUP_MAX_WEEKLY_PAIRS = CalendarSlotFinder.PREFERRED_GROUP_WEEK_LOAD;
 
     @ScheduleWriteLock.Guarded
     @Transactional
@@ -554,6 +554,17 @@ public class ScheduleGeneratorService {
             }
 
             List<SolverInput.GroupRef> groupRefs = buildGroups(candidates, config, session);
+            Map<Long, Double> plannedPairsByGroup = new HashMap<>();
+            demands.forEach(demand -> plannedPairsByGroup.merge(demand.groupId(), exactPairs.get(demand.loadId()), Double::sum));
+            Set<Long> automaticLimits = candidates.stream().map(TeacherLoad::getGroup)
+                    .filter(group -> group.getMaxWeeklyPairs() == null && !session.getGroupWeekLimitOverrides().containsKey(group.getId()))
+                    .map(StudyGroup::getId).collect(Collectors.toSet());
+            groupRefs = groupRefs.stream().map(group -> {
+                int planned = (int) Math.round(plannedPairsByGroup.getOrDefault(group.id(), 0.0));
+                if (!automaticLimits.contains(group.id()) || planned <= group.maxWeeklyPairs()) return group;
+                return new SolverInput.GroupRef(group.id(), group.name(), group.studentCount(), group.maxPairsPerDay(),
+                        Math.min(planned, GenerationGrid.MAX_GROUP_PAIRS_PER_WEEK), group.blockedSlots());
+            }).toList();
             demands = fitIntoGroupWeekCap(demands, groupRefs, exactPairs, warnings);
 
             List<com.karyakina.schedule.domain.Classroom> dbRooms = classroomRepository.findAll();
@@ -1010,34 +1021,37 @@ public class ScheduleGeneratorService {
                     GenerationGrid.slotCount() - group.blockedSlots().size(),
                     group.maxPairsPerDay() * GenerationGrid.days()));
             int total = list.stream().mapToInt(SolverInput.Demand::pairsPerWeek).sum();
-            int reduced = 0;
-            while (total > cap) {
+            double exactTotal = list.stream().mapToDouble(demand -> exactPairs.getOrDefault(demand.loadId(), (double) demand.pairsPerWeek())).sum();
+            int target = Math.min(cap, Math.max(list.size(), (int) Math.round(exactTotal)));
+            int original = total;
+            while (total != target) {
+                int step = total > target ? -1 : 1;
                 int best = -1;
-                double bestExcess = -Double.MAX_VALUE;
+                double bestBenefit = -Double.MAX_VALUE;
                 for (int i = 0; i < list.size(); i++) {
-                    SolverInput.Demand d = list.get(i);
-                    if (d.pairsPerWeek() <= 1) continue;
-                    double excess = d.pairsPerWeek() - exactPairs.getOrDefault(d.loadId(), (double) d.pairsPerWeek());
-                    if (excess > bestExcess) {
-                        bestExcess = excess;
+                    SolverInput.Demand demand = list.get(i);
+                    if (step < 0 && demand.pairsPerWeek() <= 1) continue;
+                    double exact = exactPairs.getOrDefault(demand.loadId(), (double) demand.pairsPerWeek());
+                    double benefit = step * (exact - demand.pairsPerWeek());
+                    if (benefit > bestBenefit) {
+                        bestBenefit = benefit;
                         best = i;
                     }
                 }
                 if (best < 0) break;
-                SolverInput.Demand d = list.get(best);
-                list.set(best, new SolverInput.Demand(d.loadId(), d.groupId(), d.disciplineId(), d.disciplineName(),
-                        d.teacherId(), d.pairsPerWeek() - 1, d.academicHours(), d.preferredDays(), d.preferredPairs(),
-                        d.maxPerDay()));
-                total--;
-                reduced++;
+                SolverInput.Demand demand = list.get(best);
+                list.set(best, new SolverInput.Demand(demand.loadId(), demand.groupId(), demand.disciplineId(), demand.disciplineName(),
+                        demand.teacherId(), demand.pairsPerWeek() + step, demand.academicHours(), demand.preferredDays(),
+                        demand.preferredPairs(), demand.maxPerDay()));
+                total += step;
             }
-            if (reduced > 0) {
-                log.info("Группа {}: округление дало {} пар/нед при лимите {} — снято {} пар(ы) с дисциплин, "
-                        + "округлённых вверх сильнее всего", group == null ? entry.getKey() : group.name(),
-                        total + reduced, cap, reduced);
-                warnings.add("Группа " + (group == null ? entry.getKey() : group.name()) + ": после округления "
-                        + (total + reduced) + " пар в неделю при лимите " + cap + " — у " + reduced
-                        + " дисциплин(ы) поставлено на пару меньше; остаток часов доберёт пересчёт по часам.");
+            if (total != original) {
+                log.info("Группа {}: недельный план уточнён с {} до {} пар при лимите {}",
+                        group == null ? entry.getKey() : group.name(), original, total, cap);
+            }
+            if (target < Math.round(exactTotal)) {
+                warnings.add("Группа " + (group == null ? entry.getKey() : group.name()) + " · недельный шаблон помещает "
+                        + target + " пар из " + Math.round(exactTotal) + " по плану. Остаток будет проверен по учебным датам.");
             }
             result.addAll(list);
         }

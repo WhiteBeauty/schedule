@@ -40,6 +40,8 @@ import static java.util.stream.Collectors.toMap;
 public class GroupWindowService {
 
     private static final String BALANCE_REASON = "Выравнивание нагрузки группы в семестре";
+    private static final String QUEUE_REASON = "Освобождено время для занятия из очереди";
+    private static final int MAX_SLOT_REPAIR_ATTEMPTS = 24;
 
     private final CalendarSlotFinder slotFinder;
     private final ScheduleRepository schedules;
@@ -57,14 +59,21 @@ public class GroupWindowService {
     @ScheduleWriteLock.Guarded
     @Transactional
     public Outcome normalizeSemester(int year, int semester) {
+        return normalizeSemester(year, semester, Set.of());
+    }
+
+    @ScheduleWriteLock.Guarded
+    @Transactional
+    public Outcome normalizeSemester(int year, int semester, Set<Long> groupIds) {
         LocalDateTime now = LocalDateTime.now(clock);
         LocalDate start = AcademicYearUtil.semesterStart(semester, year);
         if (start.isBefore(now.toLocalDate())) start = now.toLocalDate();
         LocalDate end = AcademicYearUtil.semesterEnd(semester, year);
         if (start.isAfter(end)) return new Outcome(0, 0, List.of());
         var calendar = slotFinder.open(year, start, end);
-        return repair(calendar, calendar.groupDates(start, end), year, null,
-                "Проверка дневного лимита и окон у группы.", now, Set.of());
+        var dates = calendar.groupDates(start, end);
+        if (!groupIds.isEmpty()) dates.keySet().retainAll(groupIds);
+        return repair(calendar, dates, year, null, "Проверка дневного лимита и окон у группы.", now, Set.of());
     }
 
     public record BalanceOutcome(int moved, List<String> warnings) {
@@ -125,19 +134,33 @@ public class GroupWindowService {
                             dailyInstances.getOrDefault(source, Map.of()), now);
                     if (movable.isEmpty()) continue;
                     for (MoveTarget target : choices) {
-                        if (!tryBalanceMove(calendar, movable, target, semester, dryRun, affectedLoads)) continue;
-                        LocalDate sourceWeek = source.with(DayOfWeek.MONDAY);
-                        LocalDate targetWeek = target.date().with(DayOfWeek.MONDAY);
-                        dayPairs.merge(source, -target.count(), Integer::sum);
-                        dayPairs.merge(target.date(), target.count(), Integer::sum);
-                        weekPairs.merge(sourceWeek, -target.count(), Integer::sum);
-                        weekPairs.merge(targetWeek, target.count(), Integer::sum);
+                        if (!tryBalanceMove(calendar, movable, target, semester, false, dryRun, affectedLoads)) continue;
+                        recordMove(source, target, dayPairs, weekPairs);
                         moved += target.count();
                         shifted = true;
                         break;
                     }
                 }
             } while (shifted);
+
+            int lunch = calendar.lunchSlots(group);
+            for (LocalDate day : days) {
+                int occupied = CalendarSlotFinder.Calendar.pairMask(calendar.pairsOfGroup(group.getId(), day));
+                if (GenerationGrid.windows(occupied, lunch) == 0) continue;
+                var movable = movablePairs(calendar, group.getId(), day, allSchedules, dailyInstances.getOrDefault(day, Map.of()), now);
+                if (movable.isEmpty()) continue;
+                int compacted = repackDay(calendar, movable, day, semester, occupied, lunch, dryRun, affectedLoads);
+                if (compacted > 0) {
+                    moved += compacted;
+                    continue;
+                }
+                for (MoveTarget target : windowRepairTargets(day, days, dayPairs, weekPairs)) {
+                    if (!tryBalanceMove(calendar, movable, target, semester, true, dryRun, affectedLoads)) continue;
+                    recordMove(day, target, dayPairs, weekPairs);
+                    moved += target.count();
+                    break;
+                }
+            }
 
             long singleDays = days.stream().filter(day -> dayPairs.get(day) == 1
                     && calendar.pairsOfGroup(group.getId(), day).stream().anyMatch(pair -> day.atTime(GenerationGrid.start(pair)).isAfter(now)))
@@ -149,6 +172,38 @@ public class GroupWindowService {
         }
         affectedLoads.forEach(monthlyRecords::recalculateHoursForLoad);
         return new BalanceOutcome(moved, List.copyOf(warnings));
+    }
+
+    private static void recordMove(LocalDate source, MoveTarget target, Map<LocalDate, Integer> dayPairs,
+                                   Map<LocalDate, Integer> weekPairs) {
+        dayPairs.merge(source, -target.count(), Integer::sum);
+        dayPairs.merge(target.date(), target.count(), Integer::sum);
+        weekPairs.merge(source.with(DayOfWeek.MONDAY), -target.count(), Integer::sum);
+        weekPairs.merge(target.date().with(DayOfWeek.MONDAY), target.count(), Integer::sum);
+    }
+
+    private List<MoveTarget> windowRepairTargets(LocalDate source, List<LocalDate> days,
+                                                 Map<LocalDate, Integer> dayPairs, Map<LocalDate, Integer> weekPairs) {
+        int sourceCount = dayPairs.get(source);
+        if (sourceCount < 2 || sourceCount > GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) return List.of();
+        int count = sourceCount == 2 ? 2 : 1;
+        var sourceWeek = source.with(DayOfWeek.MONDAY);
+        List<MoveTarget> choices = new ArrayList<>();
+        for (LocalDate target : days) {
+            if (source.equals(target)) continue;
+            int destinationCount = dayPairs.get(target) + count;
+            if (destinationCount < 2 || destinationCount > GenerationGrid.MAX_GROUP_PAIRS_PER_DAY) continue;
+            var targetWeek = target.with(DayOfWeek.MONDAY);
+            if (!sourceWeek.equals(targetWeek) && weekPairs.get(sourceWeek) - count < weekPairs.get(targetWeek)) continue;
+            int imbalance = GroupLoadBalance.dayChange(sourceCount, -count)
+                    + GroupLoadBalance.dayChange(dayPairs.get(target), count);
+            choices.add(new MoveTarget(target, count, imbalance));
+        }
+        choices.sort(Comparator.<MoveTarget, Boolean>comparing(choice -> !sourceWeek.equals(choice.date().with(DayOfWeek.MONDAY)))
+                .thenComparingDouble(MoveTarget::cost)
+                .thenComparingLong(choice -> Math.abs(ChronoUnit.DAYS.between(source, choice.date())))
+                .thenComparing(MoveTarget::date));
+        return choices;
     }
 
     private List<MoveTarget> balanceTargets(LocalDate source, List<LocalDate> days, Map<LocalDate, Integer> dayPairs,
@@ -189,7 +244,8 @@ public class GroupWindowService {
                     + GroupLoadBalance.dayChange(targetCount, count) + 3 * weekCost + spacing / horizon;
             if (cost < -0.01) choices.add(new MoveTarget(target, count, cost));
         }
-        choices.sort(Comparator.comparingDouble(MoveTarget::cost)
+        choices.sort(Comparator.<MoveTarget, Boolean>comparing(choice -> !sourceWeek.equals(choice.date().with(DayOfWeek.MONDAY)))
+                .thenComparingDouble(MoveTarget::cost)
                 .thenComparingLong(choice -> Math.abs(ChronoUnit.DAYS.between(source, choice.date())))
                 .thenComparing(MoveTarget::date));
         return choices;
@@ -201,9 +257,7 @@ public class GroupWindowService {
         var movable = new ArrayList<MovablePair>();
         var candidates = calendar.groupOccurrences(groupId, day).stream()
                 .map(occ -> allSchedules.get(occ.scheduleId)).filter(java.util.Objects::nonNull).distinct()
-                .filter(row -> row.getSpecialEventId() == null && row.getSickLeaveId() == null)
-                .filter(row -> row.getAcademicWeek() == null || HoursRecalculationService.ADDED_REASON.equals(row.getRescheduledReason())
-                        || BALANCE_REASON.equals(row.getRescheduledReason()))
+                .filter(GroupWindowService::automaticallyMovable)
                 .filter(row -> day.atTime(row.getStartTime()).isAfter(now))
                 .sorted(Comparator.comparing(Schedule::getStartTime)).toList();
         for (Schedule row : candidates) {
@@ -223,18 +277,28 @@ public class GroupWindowService {
         return movable;
     }
 
+    private static boolean automaticallyMovable(Schedule row) {
+        return row.getSpecialEventId() == null && row.getSickLeaveId() == null
+                && (row.getAcademicWeek() == null || HoursRecalculationService.ADDED_REASON.equals(row.getRescheduledReason())
+                || BALANCE_REASON.equals(row.getRescheduledReason()) || QUEUE_REASON.equals(row.getRescheduledReason())
+                || "Перенос занятия для закрытия окна у группы".equals(row.getRescheduledReason())
+                || row.getRescheduledReason() != null && row.getRescheduledReason().startsWith("Сдвиг занятия, чтобы закрыть окно у группы."));
+    }
+
     private boolean tryBalanceMove(CalendarSlotFinder.Calendar calendar, List<MovablePair> movable, MoveTarget target,
-                                   int semester, boolean dryRun, Set<Long> affectedLoads) {
+                                   int semester, boolean closeWindow, boolean dryRun, Set<Long> affectedLoads) {
         if (movable.size() < target.count()) return false;
         if (target.count() == 1) {
-            return movable.stream().anyMatch(pair -> shiftForBalance(calendar, List.of(pair), target.date(), semester, dryRun, affectedLoads));
+            return movable.stream().anyMatch(pair -> shiftForBalance(calendar, List.of(pair), target.date(), semester,
+                    closeWindow, dryRun, affectedLoads));
         }
         if (movable.size() == target.count()) {
-            return shiftForBalance(calendar, movable, target.date(), semester, dryRun, affectedLoads);
+            return shiftForBalance(calendar, movable, target.date(), semester, closeWindow, dryRun, affectedLoads);
         }
         for (int first = 0; first < movable.size() - 1; first++) {
             for (int next = first + 1; next < movable.size(); next++) {
-                if (shiftForBalance(calendar, List.of(movable.get(first), movable.get(next)), target.date(), semester, dryRun, affectedLoads)) {
+                if (shiftForBalance(calendar, List.of(movable.get(first), movable.get(next)), target.date(), semester,
+                        closeWindow, dryRun, affectedLoads)) {
                     return true;
                 }
             }
@@ -243,7 +307,7 @@ public class GroupWindowService {
     }
 
     private boolean shiftForBalance(CalendarSlotFinder.Calendar calendar, List<MovablePair> moving, LocalDate target,
-                                    int semester, boolean dryRun, Set<Long> affectedLoads) {
+                                    int semester, boolean closeWindow, boolean dryRun, Set<Long> affectedLoads) {
         MovablePair first = moving.getFirst();
         LocalDate source = first.original().date();
         Long groupId = first.load().getGroup().getId();
@@ -251,29 +315,138 @@ public class GroupWindowService {
         int lunch = calendar.lunchSlots(first.load().getGroup());
         int newSlots = oldSlots;
         for (MovablePair pair : moving) newSlots &= ~(1 << pair.original().pairIdx());
-        if ((GenerationGrid.windows(newSlots, lunch) & ~GenerationGrid.windows(oldSlots, lunch)) != 0) return false;
+        int oldWindows = GenerationGrid.windows(oldSlots, lunch);
+        int newWindows = GenerationGrid.windows(newSlots, lunch);
+        if ((newWindows & ~oldWindows) != 0 || closeWindow && newWindows == oldWindows) return false;
 
+        int targetSlots = CalendarSlotFinder.Calendar.pairMask(calendar.pairsOfGroup(groupId, target));
+        int targetWindows = GenerationGrid.windows(targetSlots, lunch);
         moving.forEach(pair -> calendar.release(pair.schedule().getId(), source));
         List<CalendarSlotFinder.Slot> destinations = new ArrayList<>();
         List<Long> temporaryIds = new ArrayList<>();
-        for (MovablePair pair : moving) {
-            Long teacherId = pair.load().getTeacher().getId();
-            var outcome = calendar.find(new CalendarSlotFinder.Request(pair.load(), teacherId, target, target, semester,
-                    pair.original().room(), pair.original().pairIdx(), 2));
-            if (!outcome.found() || outcome.slot().createsWindow()) break;
-            destinations.add(outcome.slot());
-            temporaryIds.add(calendar.occupyTemporarily(outcome.slot(), pair.load(), teacherId));
-        }
-        if (dryRun && destinations.size() == moving.size()) return true;
+        boolean placed = placeTogether(calendar, moving, target, semester, targetSlots, targetWindows, lunch,
+                destinations, temporaryIds);
+        if (dryRun && placed) return true;
         temporaryIds.forEach(id -> calendar.release(id, target));
         moving.forEach(pair -> calendar.occupy(pair.original(), pair.load(), pair.load().getTeacher().getId(), pair.schedule().getId()));
-        if (destinations.size() != moving.size()) return false;
+        if (!placed) return false;
         for (int i = 0; i < moving.size(); i++) {
             var pair = moving.get(i);
             shift(calendar, pair.schedule(), pair.instance(), source, destinations.get(i), pair.hours(),
-                    null, BALANCE_REASON, affectedLoads);
+                    null, closeWindow ? "Перенос занятия для закрытия окна у группы" : BALANCE_REASON, affectedLoads);
         }
         return true;
+    }
+
+    private int repackDay(CalendarSlotFinder.Calendar calendar, List<MovablePair> movable, LocalDate day,
+                          int semester, int occupied, int lunch, boolean dryRun, Set<Long> affectedLoads) {
+        int fixedSlots = occupied;
+        for (MovablePair pair : movable) {
+            fixedSlots &= ~(1 << pair.original().pairIdx());
+            calendar.release(pair.schedule().getId(), day);
+        }
+        var destinations = new ArrayList<CalendarSlotFinder.Slot>();
+        var reservations = new ArrayList<Long>();
+        boolean placed = placeTogether(calendar, movable, day, semester, fixedSlots, 0, lunch, destinations, reservations);
+        if (!placed || !dryRun) reservations.forEach(id -> calendar.release(id, day));
+
+        int shifted = 0;
+        for (int i = 0; i < movable.size(); i++) {
+            var pair = movable.get(i);
+            boolean changed = placed && destinations.get(i).pairIdx() != pair.original().pairIdx();
+            if (changed) {
+                shifted++;
+                if (!dryRun) {
+                    shift(calendar, pair.schedule(), pair.instance(), day, destinations.get(i), pair.hours(),
+                            null, "Сдвиг занятия, чтобы закрыть окно у группы.", affectedLoads);
+                }
+            } else if (!placed || !dryRun) {
+                calendar.occupy(pair.original(), pair.load(), pair.load().getTeacher().getId(), pair.schedule().getId());
+            }
+        }
+        return shifted;
+    }
+
+    private boolean placeTogether(CalendarSlotFinder.Calendar calendar, List<MovablePair> moving, LocalDate target,
+                                  int semester, int occupied, int priorWindows, int lunch,
+                                  List<CalendarSlotFinder.Slot> slots, List<Long> temporaryIds) {
+        if (slots.size() == moving.size()) return (GenerationGrid.windows(occupied, lunch) & ~priorWindows) == 0;
+        var pair = moving.get(slots.size());
+        var teacherId = pair.load().getTeacher().getId();
+        var request = new CalendarSlotFinder.Request(pair.load(), teacherId, target, target, semester,
+                pair.original().room(), pair.original().pairIdx(), 2);
+        for (int offset = 0; offset < GenerationGrid.pairsPerDay(); offset++) {
+            int pairIndex = (pair.original().pairIdx() + offset) % GenerationGrid.pairsPerDay();
+            if ((occupied & (1 << pairIndex)) != 0) continue;
+            var outcome = calendar.findInPair(request, pairIndex, true);
+            if (!outcome.found()) continue;
+            slots.add(outcome.slot());
+            temporaryIds.add(calendar.occupyTemporarily(outcome.slot(), pair.load(), teacherId));
+            if (placeTogether(calendar, moving, target, semester, occupied | (1 << pairIndex), priorWindows,
+                    lunch, slots, temporaryIds)) return true;
+            calendar.release(temporaryIds.removeLast(), target);
+            slots.removeLast();
+        }
+        return false;
+    }
+
+    CalendarSlotFinder.Slot openSlotFor(CalendarSlotFinder.Calendar calendar, CalendarSlotFinder.Request request,
+                                        boolean dryRun, Set<Long> affectedLoads) {
+        var load = request.load();
+        Long groupId = load.getGroup().getId();
+        var dates = calendar.groupDates(request.from(), request.to()).getOrDefault(groupId, Set.of());
+        if (dates.isEmpty()) return null;
+        var now = LocalDateTime.now(clock);
+        var scheduleRows = schedules.findByAcademicYear(calendar.academicYear()).stream().collect(toMap(Schedule::getId, row -> row));
+        var dailyInstances = instances.findByLessonDateBetween(request.from(), request.to()).stream()
+                .collect(groupingBy(LessonInstance::getLessonDate, toMap(instance -> instance.getSchedule().getId(), instance -> instance)));
+        int attempts = 0;
+        for (LocalDate day : dates) {
+            if (calendar.isGroupBlocked(groupId, day) || calendar.isTeacherAbsent(request.teacherId(), day)
+                    || !calendar.fitsAvailability(load.getTeacher(), day, -1)) continue;
+            for (var pair : movablePairs(calendar, groupId, day, scheduleRows, dailyInstances.getOrDefault(day, Map.of()), now)) {
+                if (load.getId().equals(pair.load().getId())) continue;
+                int pairIndex = pair.original().pairIdx();
+                if (!calendar.fitsAvailability(load.getTeacher(), day, pairIndex)
+                        || calendar.isTeacherBusy(request.teacherId(), day, pairIndex)
+                        && !request.teacherId().equals(pair.load().getTeacher().getId())) continue;
+                if (++attempts > MAX_SLOT_REPAIR_ATTEMPTS) return null;
+                var opened = exchangeForWaiting(calendar, request, pair, dryRun, affectedLoads);
+                if (opened != null) return opened;
+            }
+        }
+        return null;
+    }
+
+    private CalendarSlotFinder.Slot exchangeForWaiting(CalendarSlotFinder.Calendar calendar, CalendarSlotFinder.Request request,
+                                                       MovablePair displaced, boolean dryRun, Set<Long> affectedLoads) {
+        var original = displaced.original();
+        var day = original.date();
+        var oldLoad = displaced.load();
+        var oldTeacherId = oldLoad.getTeacher().getId();
+        calendar.release(displaced.schedule().getId(), day);
+        var requestAtDay = new CalendarSlotFinder.Request(request.load(), request.teacherId(), day, day, request.semester(),
+                request.preferredRoom(), original.pairIdx(), request.maxLoadPerDay());
+        var opened = calendar.findInPair(requestAtDay, original.pairIdx(), false).slot();
+        CalendarSlotFinder.Slot destination = null;
+        if (opened != null) {
+            long reserved = calendar.occupyTemporarily(opened, request.load(), request.teacherId());
+            var move = new CalendarSlotFinder.Request(oldLoad, oldTeacherId, request.from(), request.to(), request.semester(),
+                    original.room(), original.pairIdx(), 2);
+            destination = calendar.findPacedWithoutWindows(move).slot();
+            calendar.release(reserved, day);
+        }
+        if (destination == null) {
+            calendar.occupy(original, oldLoad, oldTeacherId, displaced.schedule().getId());
+            return null;
+        }
+        if (dryRun) {
+            calendar.occupyTemporarily(destination, oldLoad, oldTeacherId);
+        } else {
+            shift(calendar, displaced.schedule(), displaced.instance(), day, destination, displaced.hours(),
+                    null, QUEUE_REASON, affectedLoads);
+        }
+        return opened;
     }
 
     @ScheduleWriteLock.Guarded
@@ -323,7 +496,7 @@ public class GroupWindowService {
                             .filter(schedule -> day.atTime(schedule.getStartTime()).isAfter(now))
                             .sorted(Comparator.comparing(Schedule::getStartTime).reversed()).toList();
 
-                    if (!overLimit && shiftIntoGap(calendar, future, day, gap, occupied, lunch, year, sickLeaveId, reason, affectedLoads)) {
+                    if (!overLimit && closeGap(calendar, future, day, occupied, lunch, now, year, sickLeaveId, reason, affectedLoads)) {
                         shifted++;
                         continue;
                     }
@@ -332,8 +505,8 @@ public class GroupWindowService {
                         queued++;
                         continue;
                     }
-                    warnings.add(group.getName() + " · " + day + ". "
-                            + (overLimit ? cause : "Осталось окно на " + (gap + 1) + "-й паре: сдвинуть занятие не получилось."));
+                    warnings.add(overLimit ? group.getName() + " · " + day + ". " + cause
+                            : "Окно у группы " + group.getName() + " · " + day + ", " + (gap + 1) + "-я пара.");
                     break;
                 }
             }
@@ -342,29 +515,42 @@ public class GroupWindowService {
         return new Outcome(shifted, queued, List.copyOf(warnings));
     }
 
-    private boolean shiftIntoGap(CalendarSlotFinder.Calendar calendar, List<Schedule> future, LocalDate day, int gap,
-                                 int occupied, int lunch, int year, Long sickLeaveId, String reason, Set<Long> affectedLoads) {
+    private boolean closeGap(CalendarSlotFinder.Calendar calendar, List<Schedule> future, LocalDate day,
+                             int occupied, int lunch, LocalDateTime now, int year, Long sickLeaveId,
+                             String reason, Set<Long> affectedLoads) {
         int windows = Integer.bitCount(GenerationGrid.windows(occupied, lunch));
+        int week = AcademicYearUtil.academicWeek(day, year);
         for (Schedule source : future) {
+            if (sickLeaveId == null && !automaticallyMovable(source)) continue;
             int sourceSlots = GenerationGrid.slotsBetween(source.getStartTime(), source.getEndTime());
-            if (Integer.bitCount(sourceSlots) != 1
-                    || Integer.bitCount(GenerationGrid.windows((occupied & ~sourceSlots) | (1 << gap), lunch)) >= windows) continue;
+            if (Integer.bitCount(sourceSlots) != 1) continue;
             var load = source.getTeacherLoad();
             var teacher = load.getTeacher();
-            if (teacher == null || calendar.isTeacherBusy(teacher.getId(), day, gap)
-                    || calendar.isTeacherAbsent(teacher.getId(), day) || !calendar.fitsAvailability(teacher, day, gap)) continue;
+            if (teacher == null || calendar.isTeacherAbsent(teacher.getId(), day)) continue;
             var instance = instances.findByScheduleIdAndLessonDate(source.getId(), day).orElse(null);
-            if (instance != null && instance.getStatus() != LessonInstance.Status.PLANNED) continue;
+            if (instance != null && (instance.getStatus() != LessonInstance.Status.PLANNED || instance.getClassroomOverride() != null)) continue;
             int hours = instance == null ? HourAccountingService.pairHours(source) : instance.getDurationHours();
-            if (hours > 2) continue;
+            if (hours < 1 || hours > 2) continue;
             int students = load.getGroup().getStudentCount() == null ? 0 : load.getGroup().getStudentCount();
-            String room = calendar.freeRoom(source.getClassroom(), day, gap, students, load.getDiscipline().getName());
-            if (room == null) continue;
-            int week = AcademicYearUtil.academicWeek(day, year);
-            String note = "Сдвиг занятия, чтобы закрыть окно у группы. " + reason;
-            shift(calendar, source, instance, day, new CalendarSlotFinder.Slot(day, gap, room, week, false), hours,
-                    sickLeaveId, note, affectedLoads);
-            return true;
+            int bestWindows = windows;
+            CalendarSlotFinder.Slot best = null;
+            for (int pair = 0; pair < GenerationGrid.pairsPerDay(); pair++) {
+                int slot = 1 << pair;
+                if (((occupied | lunch) & slot) != 0 || !day.atTime(GenerationGrid.start(pair)).isAfter(now)) continue;
+                int remaining = Integer.bitCount(GenerationGrid.windows((occupied & ~sourceSlots) | slot, lunch));
+                if (remaining >= bestWindows || calendar.isTeacherBusy(teacher.getId(), day, pair)
+                        || !calendar.fitsAvailability(teacher, day, pair)) continue;
+                String room = calendar.freeRoom(source.getClassroom(), day, pair, students, load.getDiscipline().getName());
+                if (room != null) {
+                    bestWindows = remaining;
+                    best = new CalendarSlotFinder.Slot(day, pair, room, week, false);
+                }
+            }
+            if (best != null) {
+                String note = "Сдвиг занятия, чтобы закрыть окно у группы. " + reason;
+                shift(calendar, source, instance, day, best, hours, sickLeaveId, note, affectedLoads);
+                return true;
+            }
         }
         return false;
     }

@@ -842,6 +842,7 @@ public class ApiController {
     @PostMapping("/schedule/wipe")
     public ResponseEntity<?> wipeSchedule(
             @RequestParam(name = "academicYear", required = false) Integer academicYear,
+            @RequestParam(name = "semester", required = false) Integer semester,
             @RequestParam(name = "dayOfWeek", required = false) String dayOfWeekParam,
             @RequestParam(name = "academicWeek", required = false) Integer academicWeek,
             Authentication authentication) {
@@ -867,7 +868,7 @@ public class ApiController {
         }
 
         try {
-            return ResponseEntity.ok(adminDeletionService.wipeSchedule(year, dayOfWeek, academicWeek));
+            return ResponseEntity.ok(adminDeletionService.wipeSchedule(year, semester, dayOfWeek, academicWeek));
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         }

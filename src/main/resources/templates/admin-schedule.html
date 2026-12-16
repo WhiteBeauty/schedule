@@ -359,13 +359,19 @@
         </div>
         <div class="modal-body">
             <p class="text-muted" style="margin-bottom:1rem;">
-                Удаляет пары по выбранному фильтру вместе с прошедшими занятиями текущего семестра: новое
-                расписание строится с начала семестра, и после сохранения прошедшие пары засчитываются заново
-                уже по нему. Отметки о заменах и отменах за прошедшие дни при этом пропадут. Закончившийся
-                семестр не трогается. Затронутые преподаватели получат уведомление.
+                Вместе с расписанием удаляются связанные записи журнала за выбранный период, включая замены и отмены.
+                После публикации нового расписания прошедшие пары будут учтены заново.
+                Удаление доступно для текущего и будущих семестров.
             </p>
             <label style="display:block;margin-bottom:0.5rem;">Учебный год:</label>
             <input type="number" id="wipeYear" th:value="${year}" style="width:100%;margin-bottom:1rem;">
+
+            <label for="wipeSemester" style="display:block;margin-bottom:0.5rem;">Семестр</label>
+            <select id="wipeSemester" style="width:100%;margin-bottom:1rem;">
+                <option value="1">1 семестр</option>
+                <option value="2">2 семестр</option>
+                <option value="">Все незавершённые семестры</option>
+            </select>
 
             <label style="display:block;margin-bottom:0.5rem;">День недели (необязательно):</label>
             <select id="wipeDay" style="width:100%;margin-bottom:1rem;">
@@ -378,7 +384,7 @@
             </select>
 
             <label style="display:block;margin-bottom:0.5rem;">Учебная неделя (необязательно):</label>
-            <input type="number" id="wipeWeek" min="1" max="20" placeholder="Например, 5" style="width:100%;margin-bottom:1rem;">
+            <input type="number" id="wipeWeek" min="1" max="53" placeholder="Например, 5" style="width:100%;margin-bottom:1rem;">
 
             <p id="wipeScopeHint" class="text-danger" style="font-weight:600;"></p>
         </div>
@@ -686,6 +692,9 @@ function renderRecalc(r, applied) {
         html += '<p style="font-weight:600; color:var(--danger);">У части нагрузок «вычитано» больше, чем вообще стояло пар в расписании. '
             + 'Сначала нажмите «Сверить «вычитано» с журналом», иначе пересчёт по этим нагрузкам пропускается.</p>';
     }
+    if (r.remainingHours) {
+        html += '<p class="text-danger">В расписание пока не помещаются ' + r.remainingHours + ' акад. ч.</p>';
+    }
     if (r.unresolved.length) {
         html += '<p style="font-weight:600; color:var(--danger); margin-top:0.75rem;">Требует внимания:</p><ul style="font-size:0.82rem;">';
         r.unresolved.forEach(u => { html += '<li>' + recalcEsc(u) + '</li>'; });
@@ -859,6 +868,10 @@ function loadSelectOptions() {
 function openWipeModal() {
     const year = document.getElementById('yearSelect') ? document.getElementById('yearSelect').value : window.DEFAULT_ACADEMIC_YEAR;
     document.getElementById('wipeYear').value = year;
+    const generationSemester = document.getElementById('genSemesterSelect')?.value;
+    const month = new Date().getMonth() + 1;
+    document.getElementById('wipeSemester').value = generationSemester === '1' || generationSemester === '2'
+        ? generationSemester : (month < 7 ? '2' : '1');
     document.getElementById('wipeDay').value = '';
     document.getElementById('wipeWeek').value = '';
     updateWipeHint();
@@ -869,42 +882,38 @@ function closeWipeModal() {
     document.getElementById('wipeModal').classList.remove('active');
 }
 
-function updateWipeHint() {
-    const day = document.getElementById('wipeDay').value;
+function wipeSelection() {
+    const year = document.getElementById('wipeYear').value;
+    const semester = document.getElementById('wipeSemester').value;
+    const dayField = document.getElementById('wipeDay');
     const week = document.getElementById('wipeWeek').value;
-    const hint = document.getElementById('wipeScopeHint');
-    if (!day && !week) {
-        hint.textContent = 'Будет удалено ВСЁ расписание за этот учебный год.';
-    } else if (day && week) {
-        hint.textContent = 'Будут удалены пары: ' + day + ', неделя ' + week + '.';
-    } else if (day) {
-        hint.textContent = 'Будут удалены все пары этого дня недели (все недели).';
-    } else {
-        hint.textContent = 'Будут удалены все пары этой учебной недели (все дни).';
-    }
+    const params = new URLSearchParams({academicYear: year});
+    if (semester) params.set('semester', semester);
+    if (dayField.value) params.set('dayOfWeek', dayField.value);
+    if (week) params.set('academicWeek', week);
+    const filters = [semester ? semester + ' семестр' : 'все незавершённые семестры', year + '/' + (Number(year) + 1)];
+    if (dayField.value) filters.push(dayField.selectedOptions[0].textContent);
+    if (week) filters.push('учебная неделя ' + week);
+    return {params, scope: filters.join(', ')};
+}
+
+function updateWipeHint() {
+    document.getElementById('wipeScopeHint').textContent = 'Будут удалены записи расписания за выбранный период — ' + wipeSelection().scope + '.';
 }
 
 document.addEventListener('DOMContentLoaded', () => {
-    const dayEl = document.getElementById('wipeDay');
-    const weekEl = document.getElementById('wipeWeek');
-    if (dayEl) dayEl.addEventListener('change', updateWipeHint);
-    if (weekEl) weekEl.addEventListener('input', updateWipeHint);
+    for (const id of ['wipeYear', 'wipeSemester', 'wipeDay', 'wipeWeek']) {
+        document.getElementById(id)?.addEventListener('input', updateWipeHint);
+    }
 });
 
 async function executeWipe() {
-    const year = document.getElementById('wipeYear').value;
-    const day = document.getElementById('wipeDay').value;
-    const week = document.getElementById('wipeWeek').value;
-
-    const scopeText = !day && !week ? 'ВСЁ расписание за учебный год ' + year
-        : (day && week ? 'пары: ' + day + ', неделя ' + week
-        : (day ? 'все пары дня ' + day : 'все пары недели ' + week));
-
-    if (!confirm('Вы уверены? Будет удалено: ' + scopeText + '. Это действие необратимо.')) return;
-
-    const params = new URLSearchParams({ academicYear: year });
-    if (day) params.set('dayOfWeek', day);
-    if (week) params.set('academicWeek', week);
+    const {params, scope} = wipeSelection();
+    if (!params.get('academicYear')) {
+        showToast('Укажите учебный год', 'danger');
+        return;
+    }
+    if (!confirm('Удалить расписание и связанные записи журнала? Выбранный период — ' + scope + '.')) return;
 
     try {
         const res = await fetch('/api/schedule/wipe?' + params, { method: 'POST' });
@@ -914,7 +923,7 @@ async function executeWipe() {
             return;
         }
         const result = await res.json();
-        showToast('Удалено пар: ' + result.deletedPairs + ' (' + result.scope + ')', 'success');
+        showToast('Затронуто записей: ' + result.deletedPairs + ' (' + result.scope + ')', 'success');
         closeWipeModal();
         loadSchedule();
     } catch (e) {
@@ -1405,13 +1414,13 @@ function loadGroups() {
             data.forEach(g => {
                 const tr = document.createElement('tr');
                 const lunch = (g.lunchStart && g.lunchEnd) ? (g.lunchStart.substring(0,5) + '–' + g.lunchEnd.substring(0,5)) : '<span class="text-muted">общий поток</span>';
-                const weeklyLimit = g.maxWeeklyPairs ? g.maxWeeklyPairs : '<span class="text-muted">18 (по умолчанию)</span>';
+                const weeklyLimit = g.maxWeeklyPairs ? g.maxWeeklyPairs : '<span class="text-muted">Авто · до 20</span>';
                 tr.innerHTML = `
                     <td>${g.name}</td>
                     <td>${g.course}</td>
                     <td>${g.specialty || '-'}</td>
                     <td>${lunch} <button class="btn btn-sm btn-secondary" onclick="editGroupLunch(${g.id}, '${g.lunchStart || ''}', '${g.lunchEnd || ''}')" title="Изменить обед этой группы">Изменить</button></td>
-                    <td>${weeklyLimit} <button class="btn btn-sm btn-secondary" onclick="editGroupWeeklyLimit(${g.id}, ${g.maxWeeklyPairs || 18})" title="Изменить недельный лимит пар этой группы">Изменить</button></td>
+                    <td>${weeklyLimit} <button class="btn btn-sm btn-secondary" onclick="editGroupWeeklyLimit(${g.id}, ${g.maxWeeklyPairs || 'null'})" title="Изменить недельный лимит пар этой группы">Изменить</button></td>
                     <td>
                         <button class="btn btn-sm btn-secondary" onclick="editGroup(${g.id}, '${g.name}', ${g.course}, '${g.specialty || ''}')">Изменить</button>
                         <button class="btn btn-sm btn-danger" onclick="deleteGroup(${g.id})">Удалить</button>
@@ -1441,17 +1450,17 @@ function editGroupLunch(id, currentStart, currentEnd) {
 }
 
 function editGroupWeeklyLimit(id, current) {
-    const value = prompt('Максимум пар в неделю у этой группы (по умолчанию 18):', current);
+    const value = prompt('Укажите лимит от 1 до 20 или оставьте поле пустым для автоматического лимита.', current ?? '');
     if (value === null) return;
     const trimmed = value.trim();
-    if (trimmed !== '' && (isNaN(trimmed) || Number(trimmed) < 1)) {
-        showToast('Введите число больше нуля или оставьте пусто, чтобы вернуть значение по умолчанию (18)', 'danger');
+    if (trimmed !== '' && (isNaN(trimmed) || Number(trimmed) < 1 || Number(trimmed) > 20)) {
+        showToast('Введите число от 1 до 20 или оставьте поле пустым', 'danger');
         return;
     }
     fetch(`/api/admin/groups/${id}`, {
         method: 'PUT',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({maxWeeklyPairs: trimmed === '' || Number(trimmed) === 18 ? null : Number(trimmed)})
+        body: JSON.stringify({maxWeeklyPairs: trimmed === '' ? null : Number(trimmed)})
     }).then(r => {
         if (r.ok) { loadGroups(); showToast('Лимит обновлён', 'success'); }
         else showToast('Ошибка обновления лимита', 'danger');

@@ -4,12 +4,16 @@ import com.karyakina.schedule.domain.*;
 import com.karyakina.schedule.dto.WipeScheduleResultDto;
 import com.karyakina.schedule.dto.WipeDatabaseResultDto;
 import com.karyakina.schedule.repository.*;
+import com.karyakina.schedule.util.AcademicYearUtil;
+import com.karyakina.schedule.util.ScheduleOccurrence;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Clock;
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -42,6 +46,7 @@ public class AdminDeletionService {
     private final com.karyakina.schedule.repository.UnresolvedRescheduleRepository unresolvedRescheduleRepository;
     private final com.karyakina.schedule.repository.TarificationRepository tarificationRepository;
     private final LessonInstanceService lessonInstanceService;
+    private final Clock clock;
     private final org.springframework.beans.factory.ObjectProvider<com.karyakina.schedule.component.DataInitializer> dataInitializerProvider;
 
     @ScheduleWriteLock.Guarded
@@ -126,80 +131,106 @@ public class AdminDeletionService {
     @ScheduleWriteLock.Guarded
     @Transactional
     public WipeScheduleResultDto wipeSchedule(Integer academicYear, DayOfWeek dayOfWeek, Integer academicWeek) {
-        List<Schedule> schedules;
-        String scope;
+        return wipeSchedule(academicYear, null, dayOfWeek, academicWeek);
+    }
 
-        if (dayOfWeek != null && academicWeek != null) {
-            schedules = scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, dayOfWeek).stream()
-                    .filter(s -> academicWeek.equals(s.getAcademicWeek()))
-                    .collect(Collectors.toList());
-            scope = "день " + dayOfWeek + ", неделя " + academicWeek;
-        } else if (dayOfWeek != null) {
-            schedules = scheduleRepository.findByAcademicYearAndDayOfWeek(academicYear, dayOfWeek);
-            scope = "день " + dayOfWeek + " (все недели)";
-        } else if (academicWeek != null) {
-            schedules = scheduleRepository.findByAcademicYearAndAcademicWeek(academicYear, academicWeek);
-            scope = "неделя " + academicWeek + " (все дни)";
-        } else {
-            schedules = scheduleRepository.findByAcademicYear(academicYear);
-            scope = "весь учебный год " + academicYear;
+    @ScheduleWriteLock.Guarded
+    @Transactional
+    public WipeScheduleResultDto wipeSchedule(int academicYear, Integer semester, DayOfWeek dayOfWeek, Integer academicWeek) {
+        if (semester != null && semester != 1 && semester != 2) {
+            throw new IllegalArgumentException("Выберите первый или второй семестр.");
+        }
+        LocalDate today = LocalDate.now(clock);
+        Set<Integer> terms = new HashSet<>();
+        for (int term = 1; term <= 2; term++) {
+            if ((semester == null || semester == term) && !today.isAfter(AcademicYearUtil.semesterEnd(term, academicYear))) {
+                terms.add(term);
+            }
+        }
+        if (semester != null && terms.isEmpty()) {
+            throw new IllegalArgumentException("Выбранный семестр завершён. Его расписание и журнал сохраняются.");
         }
 
-        List<Schedule> toDelete = withoutFinishedSemesters(schedules);
-        int count = toDelete.size();
+        String scope = academicYear + "/" + (academicYear + 1)
+                + (semester == null ? ", незавершённые семестры" : ", " + semester + " семестр")
+                + (dayOfWeek == null ? "" : ", " + dayOfWeek)
+                + (academicWeek == null ? "" : ", учебная неделя " + academicWeek);
+        var selected = scheduleRepository.findByAcademicYear(academicYear).stream()
+                .filter(row -> dayOfWeek == null || dayOfWeek == row.getDayOfWeek())
+                .filter(row -> academicWeek == null || academicWeek.equals(row.getAcademicWeek()))
+                .toList();
+        List<Schedule> fullRemoval = new ArrayList<>();
+        List<Schedule> partialRemoval = new ArrayList<>();
+        for (Schedule row : selected) {
+            var rowTerms = scheduleSemesters(row, academicYear);
+            if (Collections.disjoint(rowTerms, terms)) continue;
+            if (terms.containsAll(rowTerms)) {
+                fullRemoval.add(row);
+            } else {
+                row.setSemester(rowTerms.stream().filter(term -> !terms.contains(term)).findFirst().orElseThrow());
+                partialRemoval.add(row);
+            }
+        }
+
+        if (!partialRemoval.isEmpty()) {
+            List<LessonInstance> removed = lessonInstanceRepository
+                    .findByScheduleIdIn(partialRemoval.stream().map(Schedule::getId).toList()).stream()
+                    .filter(instance -> terms.contains(AcademicYearUtil.semesterOfDate(instance.getLessonDate())))
+                    .toList();
+            lessonInstanceService.revertHoursBeforeScheduleDeletion(removed);
+            deleteInstancesWithSubstitutions(removed);
+        }
+        deleteSchedulesCascade(fullRemoval, true);
+
+        if (dayOfWeek == null && academicWeek == null && !terms.isEmpty()) {
+            var loads = loadRepository.findByAcademicYear(academicYear).stream()
+                    .collect(Collectors.toMap(TeacherLoad::getId, load -> load));
+            var stale = unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear).stream()
+                    .filter(item -> terms.size() == 2
+                            || terms.stream().anyMatch(term -> item.belongsTo(term, loads.get(item.getTeacherLoadId()))))
+                    .map(UnresolvedReschedule::getId).toList();
+            unresolvedRescheduleRepository.deleteAllByIdInBatch(stale);
+        }
 
         Map<Long, List<Schedule>> byTeacher = new HashMap<>();
-        for (Schedule s : toDelete) {
-            if (s.getTeacherLoad() == null || s.getTeacherLoad().getTeacher() == null) continue;
-            byTeacher.computeIfAbsent(s.getTeacherLoad().getTeacher().getId(), k -> new ArrayList<>()).add(s);
+        for (Schedule row : java.util.stream.Stream.concat(fullRemoval.stream(), partialRemoval.stream()).toList()) {
+            var teacher = row.getTeacherLoad().getTeacher();
+            if (teacher != null) byTeacher.computeIfAbsent(teacher.getId(), id -> new ArrayList<>()).add(row);
         }
-        for (Map.Entry<Long, List<Schedule>> entry : byTeacher.entrySet()) {
-            Teacher t = entry.getValue().get(0).getTeacherLoad().getTeacher();
+        for (var entry : byTeacher.values()) {
+            var teacher = entry.getFirst().getTeacherLoad().getTeacher();
             try {
-                notificationService.notifyTeacher(t, Notification.Type.SCHEDULE_CHANGED,
-                        "Массовое удаление пар из расписания",
-                        "Администратор удалил из вашего расписания пар: " + entry.getValue().size()
-                                + " (" + scope + ").",
+                notificationService.notifyTeacher(teacher, Notification.Type.SCHEDULE_CHANGED,
+                        "Массовое удаление занятий из расписания",
+                        "Администратор убрал записи из вашего расписания (" + scope + "). Затронуто записей — " + entry.size() + ".",
                         null, "/schedule", false);
-            } catch (Exception e) {
-                log.warn("Не удалось отправить уведомление преподавателю {}: {}", t.getId(), e.getMessage());
+            } catch (RuntimeException error) {
+                log.warn("Не удалось уведомить преподавателя {} о сносе расписания", teacher.getId(), error);
             }
         }
 
-        deleteSchedulesCascade(toDelete, true);
-        if (dayOfWeek == null && academicWeek == null) {
-            List<Long> stale = unresolvedRescheduleRepository.findByAcademicYearOrderByOriginalDateAsc(academicYear)
-                    .stream()
-                    .filter(u -> (!semesterFinished(1, academicYear) && u.belongsTo(1))
-                            || (!semesterFinished(2, academicYear) && u.belongsTo(2)))
-                    .map(com.karyakina.schedule.domain.UnresolvedReschedule::getId)
-                    .toList();
-            if (!stale.isEmpty()) {
-                unresolvedRescheduleRepository.deleteAllByIdInBatch(stale);
-            }
-        }
-
-        log.info("Снос расписания: {} ({} пар удалено вместе с прошедшими занятиями, {} оставлено в закончившемся семестре)",
-                scope, toDelete.size(), count - toDelete.size());
-        return WipeScheduleResultDto.builder().deletedPairs(toDelete.size()).scope(scope).build();
+        int count = fullRemoval.size() + partialRemoval.size();
+        log.info("Снос расписания: {} (удалено записей {}, ограничено другим семестром {})",
+                scope, fullRemoval.size(), partialRemoval.size());
+        return WipeScheduleResultDto.builder().deletedPairs(count).scope(scope).build();
     }
 
-    // закончившийся семестр не трогаем иначе пропадут его часы
-    private List<Schedule> withoutFinishedSemesters(List<Schedule> schedules) {
-        List<Schedule> toDelete = new ArrayList<>();
-        for (Schedule s : schedules) {
-            int semester = s.getSemester() != null ? s.getSemester()
-                    : com.karyakina.schedule.util.AcademicYearUtil.getCurrentSemester();
-            if (!semesterFinished(semester, s.getAcademicYear())) {
-                toDelete.add(s);
+    private Set<Integer> scheduleSemesters(Schedule row, int academicYear) {
+        if (row.getSemester() != null) return Set.of(row.getSemester());
+        if (row.getAcademicWeek() != null) {
+            int semester = AcademicYearUtil.semesterOfDate(ScheduleOccurrence.dateOf(academicYear, row.getAcademicWeek(), row.getDayOfWeek()));
+            return semester == 0 ? Set.of() : Set.of(semester);
+        }
+        Set<Integer> terms = new HashSet<>();
+        for (int semester = 1; semester <= 2; semester++) {
+            LocalDate start = AcademicYearUtil.semesterStart(semester, academicYear);
+            LocalDate end = AcademicYearUtil.semesterEnd(semester, academicYear);
+            if (start.datesUntil(end.plusDays(1)).anyMatch(day -> !AcademicYearUtil.isVacation(day)
+                    && ScheduleOccurrence.occursOn(row, day, academicYear))) {
+                terms.add(semester);
             }
         }
-        return toDelete;
-    }
-
-    private static boolean semesterFinished(int semester, int academicYear) {
-        return java.time.LocalDate.now().isAfter(
-                com.karyakina.schedule.util.AcademicYearUtil.semesterEnd(semester, academicYear));
+        return terms;
     }
 
     // недельные пары группы в семестре вместе с их занятиями чтобы собрать неделю заново

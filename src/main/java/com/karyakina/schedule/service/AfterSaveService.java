@@ -131,7 +131,8 @@ public class AfterSaveService {
                 LocalDate start = AcademicYearUtil.semesterStart(semester, job.academicYear);
                 if (today.isBefore(start)) {
                     synchronized (job) {
-                        job.notes.add("Начало " + semester + " семестра " + start.format(DateTimeFormatter.ofPattern("dd.MM.yyyy")));
+                        job.notes.add("Начало " + semester + " семестра " + start.format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+                                + ". До этой даты проведённые часы не начисляются");
                     }
                 } else {
                     step(job, "Засчитываем прошедшие пары " + semester + " семестра",
@@ -142,11 +143,15 @@ public class AfterSaveService {
                     var result = hoursRecalculationService.recalculate(job.academicYear, semester,
                             job.loadIds == null || job.loadIds.isEmpty() ? null : job.loadIds, false);
                     synchronized (job) {
-                        job.notes.add(semester + " семестр: добавлено пар " + result.added().size() + ", снято "
-                                + result.cancelled().size() + (result.moved() > 0 ? ", перенесено для выравнивания " + result.moved() : "")
-                                + (result.uncoveredLoadIds().isEmpty() ? ""
-                                : ", нагрузок в очереди " + result.uncoveredLoadIds().size()));
-                        result.unresolved().stream().filter(warning -> warning.contains("дней с одной парой")).forEach(job.notes::add);
+                        long shortened = result.shortenedOccurrences();
+                        job.notes.add(semester + " семестр · будущие занятия — добавлено " + (result.added().size() - shortened)
+                                + ", убрано сверх плана " + (result.cancelled().size() - shortened)
+                                + (shortened > 0 ? ", сокращено по остатку часов " + shortened : "")
+                                + (result.moved() > 0 ? ", перенесено на другое время " + result.moved() : "")
+                                + (result.uncoveredLoadIds().isEmpty() ? "" : ", не размещено " + result.remainingHours()
+                                + " акад. ч по " + result.uncoveredLoadIds().size() + " нагрузкам"));
+                        result.unresolved().stream().filter(warning -> warning.contains("дней с одной парой")
+                                || warning.startsWith("Окно у группы")).forEach(job.notes::add);
                     }
                 });
             }

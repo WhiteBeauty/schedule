@@ -265,6 +265,42 @@ class ScheduleWorkflowTest {
     }
 
     @Test
+    void wipingSpringPreservesAutumnJournalAndKeepsTheAutumnPartOfLegacyRows() throws Exception {
+        when(clock.instant()).thenReturn(MONDAY.atTime(18, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 8, 8);
+        var autumn = pair(load, MONDAY, 0, "1");
+        journal.generateInstancesForDate(MONDAY, YEAR);
+        var credited = instances.findByScheduleIdAndLessonDate(autumn.getId(), MONDAY).orElseThrow();
+        journal.confirmInstance(credited.getId(), "test");
+        var legacy = schedules.save(autumn.toBuilder().id(null).semester(null).academicWeek(null)
+                .dayOfWeek(DayOfWeek.TUESDAY).build());
+        LocalDate april = LocalDate.of(YEAR + 1, 4, 5).with(DayOfWeek.MONDAY);
+        var spring = timetable.createSchedule(load.getId(), april.getDayOfWeek(), GenerationGrid.start(0), GenerationGrid.end(0),
+                "1", AcademicYearUtil.academicWeek(april, YEAR), YEAR, 2);
+        journal.generateInstancesForDate(april.plusDays(1), YEAR);
+        assertThat(instances.findByScheduleIdAndLessonDate(legacy.getId(), april.plusDays(1))).isPresent();
+        var autumnWait = unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1).teacherLoadId(load.getId()).hours(2).build());
+        var ambiguous = unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).teacherLoadId(load.getId()).hours(2).build());
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(2).teacherLoadId(load.getId()).hours(2).build());
+        var admin = session(users.findByEmail(BOOTSTRAP).orElseThrow());
+
+        mvc.perform(post("/api/schedule/wipe").session(admin).param("academicYear", String.valueOf(YEAR)).param("semester", "3"))
+                .andExpect(status().isBadRequest());
+        assertThat(schedules.findById(spring.getId())).isPresent();
+        mvc.perform(post("/api/schedule/wipe").session(admin).param("academicYear", String.valueOf(YEAR)).param("semester", "2"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.deletedPairs").value(2));
+
+        assertThat(schedules.findById(spring.getId())).isEmpty();
+        assertThat(schedules.findById(legacy.getId()).orElseThrow().getSemester()).isOne();
+        assertThat(instances.findByScheduleIdAndLessonDate(legacy.getId(), april.plusDays(1))).isEmpty();
+        assertThat(instances.findById(credited.getId()).orElseThrow().getStatus()).isEqualTo(LessonInstance.Status.CONFIRMED);
+        assertThat(loads.findById(load.getId()).orElseThrow().getReadHours()).isEqualTo(2);
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).extracting(UnresolvedReschedule::getId)
+                .containsExactlyInAnyOrder(autumnWait.getId(), ambiguous.getId());
+        assertThat(users.findByEmail(BOOTSTRAP)).isPresent();
+    }
+
+    @Test
     void autumnHoursAreCreditedToAutumnEvenWhenTheFirstRecalculationRunsInSpring() {
         var row = pair(load, MONDAY, 0, "1");
         when(clock.instant()).thenReturn(LocalDate.of(YEAR + 1, 1, 15).atTime(18, 0).toInstant(ZoneOffset.UTC));
@@ -496,6 +532,150 @@ class ScheduleWorkflowTest {
         assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date)).values())
                 .allSatisfy(day -> assertThat(day.size()).isBetween(2, 4));
         assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+    }
+
+    @Test
+    void aFlexibleLessonCanBeMovedToPlaceARestrictedWaitingTeacherWithoutAWindow() {
+        when(clock.instant()).thenReturn(MONDAY.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 2, 0);
+        var flexible = pair(load, MONDAY, 0, "1");
+        flexible.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+        schedules.save(flexible);
+
+        var restricted = newTeacher("Ведёт только первую пару");
+        restricted.setForbiddenPairs("2,3,4,5");
+        restricted.setDaysOff("2,3,4,5");
+        teachers.save(restricted);
+        var waiting = newLoad(restricted, group, subject);
+        plan(waiting, 2, 0);
+        for (LocalDate day = MONDAY.plusWeeks(1); !day.isAfter(AcademicYearUtil.semesterEnd(1, YEAR)); day = day.plusWeeks(1)) {
+            events.save(SpecialEvent.builder().academicYear(YEAR).group(group).type(SpecialEvent.Type.EXAM)
+                    .startDate(day).endDate(day).build());
+        }
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1)
+                .teacherLoadId(waiting.getId()).hours(2).reason("Автосоставление").build());
+
+        var preview = recalculation.recalculate(YEAR, 1, Set.of(waiting.getId()), true);
+        assertThat(preview.remainingHours()).isZero();
+        assertThat(preview.moved()).isOne();
+        assertThat(instances.findByScheduleIdAndLessonDate(flexible.getId(), MONDAY)).isEmpty();
+
+        var applied = recalculation.recalculate(YEAR, 1, Set.of(waiting.getId()), false);
+        assertThat(applied.remainingHours()).isZero();
+        assertThat(applied.moved()).isOne();
+        assertThat(calendar.getRange(MONDAY, MONDAY, YEAR, null, group.getId(), false).lessons())
+                .extracting(MonthLessonDto::pairNumber, MonthLessonDto::actualTeacherId)
+                .containsExactly(org.assertj.core.api.Assertions.tuple(1, restricted.getId()), org.assertj.core.api.Assertions.tuple(2, teacher.getId()));
+        assertThat(unresolved.findByAcademicYearOrderByOriginalDateAsc(YEAR)).isEmpty();
+    }
+
+    @Test
+    void closesAnAutomaticWindowByShiftingToTheOtherSideOfTheDay() {
+        when(clock.instant()).thenReturn(MONDAY.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 2, 0);
+        teacher.setForbiddenPairs("2,3,5");
+        teachers.save(teacher);
+        var early = pair(load, MONDAY, 0, "1");
+        early.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+        schedules.save(early);
+
+        var restricted = newTeacher("Ведёт третью пару");
+        restricted.setForbiddenPairs("1,2,4,5");
+        teachers.save(restricted);
+        var fixed = newLoad(restricted, group, subject);
+        plan(fixed, 2, 0);
+        pair(fixed, MONDAY, 2, "1");
+
+        var applied = recalculation.recalculate(YEAR, 1, null, false);
+        assertThat(applied.unresolved()).noneMatch(warning -> warning.startsWith("Окно у группы"));
+        assertThat(calendar.getRange(MONDAY, MONDAY, YEAR, null, group.getId(), false).lessons())
+                .extracting(MonthLessonDto::pairNumber).containsExactly(3, 4);
+    }
+
+    @Test
+    void rebuildsAWholeDayWhenTwoCoordinatedMovesAreNeededToCloseAWindow() {
+        LocalDate day = AcademicYearUtil.semesterEnd(1, YEAR);
+        when(clock.instant()).thenReturn(day.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 2, 0);
+        teacher.setForbiddenPairs("3,4,5");
+        teachers.save(teacher);
+        var first = pair(load, day, 0, "1");
+        first.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+        schedules.save(first);
+
+        var secondTeacher = newTeacher("Ведёт вторую или третью пару");
+        secondTeacher.setForbiddenPairs("1,4,5");
+        teachers.save(secondTeacher);
+        var secondLoad = newLoad(secondTeacher, group, subject);
+        plan(secondLoad, 2, 0);
+        var second = pair(secondLoad, day, 1, "1");
+        second.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+        schedules.save(second);
+
+        var fixed = newLoad(newTeacher("Ведёт закреплённую пару"), group, subject);
+        plan(fixed, 2, 0);
+        var anchor = pair(fixed, day, 3, "1");
+
+        var preview = recalculation.recalculate(YEAR, 1, null, true);
+        assertThat(preview.moved()).isEqualTo(2);
+        assertThat(calendar.getRange(day, day, YEAR, null, group.getId(), false).lessons())
+                .extracting(MonthLessonDto::pairNumber).containsExactly(1, 2, 4);
+
+        var applied = recalculation.recalculate(YEAR, 1, null, false);
+        assertThat(applied.moved()).isEqualTo(2);
+        assertThat(applied.added()).isEmpty();
+        assertThat(applied.cancelled()).isEmpty();
+        var lessons = calendar.getRange(day, day, YEAR, null, group.getId(), false).lessons();
+        assertThat(lessons).extracting(MonthLessonDto::pairNumber).containsExactly(2, 3, 4);
+        assertThat(lessons.getLast().scheduleId()).isEqualTo(anchor.getId());
+    }
+
+    @Test
+    void splitsFourAutomaticLessonsAcrossTwoDaysWhenTheWeekHasRoom() {
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        LocalDate monday = end.with(DayOfWeek.MONDAY);
+        when(clock.instant()).thenReturn(monday.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        plan(load, 8, 0);
+        for (int pairIdx = 0; pairIdx < 4; pairIdx++) {
+            var generated = pair(load, monday, pairIdx, "1");
+            generated.setRescheduledReason(HoursRecalculationService.ADDED_REASON);
+            schedules.save(generated);
+        }
+
+        var result = recalculation.recalculate(YEAR, 1, null, false);
+        assertThat(result.moved()).isEqualTo(2);
+        var lessons = calendar.getRange(monday, end, YEAR, null, group.getId(), false).lessons();
+        assertThat(lessons).hasSize(4);
+        assertThat(lessons.stream().collect(java.util.stream.Collectors.groupingBy(MonthLessonDto::date)).values())
+                .hasSize(2).allSatisfy(day -> assertThat(day).hasSize(2));
+    }
+
+    @Test
+    void automaticWeeklyLimitUsesSpareCapacityWhileExplicitEighteenStaysInForce() {
+        LocalDate end = AcademicYearUtil.semesterEnd(1, YEAR);
+        LocalDate monday = end.with(DayOfWeek.MONDAY).minusWeeks(1);
+        when(clock.instant()).thenReturn(monday.atTime(7, 0).toInstant(ZoneOffset.UTC));
+        group.setMaxWeeklyPairs(18);
+        groups.save(group);
+        plan(load, 36, 0);
+        for (int day = 0; day < 5; day++) {
+            for (int pairIdx = 0; pairIdx < (day == 4 ? 2 : 4); pairIdx++) {
+                pair(load, monday.plusDays(day), pairIdx, "1");
+            }
+        }
+        events.save(SpecialEvent.builder().academicYear(YEAR).group(group).type(SpecialEvent.Type.EXAM)
+                .startDate(monday.plusWeeks(1)).endDate(end).build());
+        var waiting = newLoad(newTeacher("Ожидает свободной пары"), group, subject);
+        plan(waiting, 2, 0);
+        unresolved.save(UnresolvedReschedule.builder().academicYear(YEAR).semester(1)
+                .teacherLoadId(waiting.getId()).hours(2).reason("Автосоставление").build());
+
+        assertThat(recalculation.recalculate(YEAR, 1, Set.of(waiting.getId()), false).remainingHours()).isEqualTo(2);
+        group.setMaxWeeklyPairs(null);
+        groups.save(group);
+        assertThat(recalculation.recalculate(YEAR, 1, Set.of(waiting.getId()), false).remainingHours()).isZero();
+        assertThat(calendar.getRange(monday, monday.plusDays(4), YEAR, null, group.getId(), false).lessons()).hasSize(19);
+        assertThat(calendar.getRange(monday.plusDays(4), monday.plusDays(4), YEAR, null, group.getId(), false).lessons()).hasSize(3);
     }
 
     @Test
